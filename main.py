@@ -32,6 +32,7 @@ durum = {
 
 son_pcm_veri = b""
 loglar = []
+sohbet_gecmisi = []
 
 
 def tr_saat() -> str:
@@ -69,7 +70,7 @@ async def metni_pcm_yap(metin: str) -> bytes:
     if not temiz_metin:
         return b""
 
-    communicate = edge_tts.Communicate(temiz_metin, "tr-TR-AhmetNeural", rate="+0%")
+    communicate = edge_tts.Communicate(temiz_metin, "tr-TR-AhmetNeural", rate="+3%")
     mp3_tampon = io.BytesIO()
     async for parca in communicate.stream():
         if parca["type"] == "audio":
@@ -119,10 +120,14 @@ async def metni_pcm_yap(metin: str) -> bytes:
 
 
 def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
+    gecmis_metin = ""
+    if sohbet_gecmisi:
+        gecmis_metin = " Onceki konusma ozeti: " + " | ".join(sohbet_gecmisi[-4:])
+
     sistem_komutu = (
-        "Sen Sentio adinda samimi, zeki ve dogal konusan bir akilli kapi zili ve ev asistanisin. "
-        "Kullanicinin sesli sorusuna 1 veya 2 tam, akici Turkce cumleyle cevap ver. "
-        "Cumleyi asla yarim birakma; yildiz, markdown veya emoji kullanma."
+        "Sen Sentio adinda samimi, esprili, zeki ve dogal konusan bir akilli kapi zili ve ev asistanisin. "
+        "Kullanicinin sesli sorusuna 1 ile 3 tam, akici Turkce cumleyle cevap ver. "
+        "Cumleyi asla yarim birakma; yildiz, markdown veya emoji kullanma." + gecmis_metin
     )
 
     son_hata = ""
@@ -130,8 +135,8 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
         try:
             ayar_param = {
                 "system_instruction": sistem_komutu,
-                "max_output_tokens": 800,
-                "temperature": 0.7,
+                "max_output_tokens": 1000,
+                "temperature": 0.75,
             }
             if "2.5" in model_adi:
                 ayar_param["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
@@ -146,6 +151,9 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
             )
             metin = metin_temizle(yanit.text or "")
             if metin:
+                sohbet_gecmisi.append(f"Sentio: {metin}")
+                if len(sohbet_gecmisi) > 6:
+                    sohbet_gecmisi.pop(0)
                 return model_adi, metin
         except Exception as e:
             son_hata = str(e)
