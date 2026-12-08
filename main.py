@@ -4,6 +4,8 @@ import io
 import json
 import wave
 import time
+import array
+import math
 import asyncio
 import threading
 import subprocess
@@ -13,7 +15,6 @@ import urllib.request
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 
-import numpy as np
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 import edge_tts
@@ -405,9 +406,9 @@ def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
         parcalar = []
         for kare in giris.decode(audio=0):
             for yeni in resampler.resample(kare):
-                parcalar.append(yeni.to_ndarray().tobytes())
+                parcalar.append(bytes(yeni.planes[0]))
         for yeni in resampler.resample(None):
-            parcalar.append(yeni.to_ndarray().tobytes())
+            parcalar.append(bytes(yeni.planes[0]))
         pcm = b"".join(parcalar)
         if pcm:
             return pcm
@@ -431,30 +432,45 @@ def pcm_isle(pcm: bytes) -> bytes:
     """DC temizle, RMS normalize et, yumusak limiter, fade, sonuna sessizlik ekle."""
     if len(pcm) < 1600:
         return b""
-    x = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
-    x = x - float(np.mean(x))
-    rms = float(np.sqrt(np.mean(x * x))) + 1e-6
-    x = x * min(8.0, HEDEF_RMS / rms)
-    x = LIMITER_SEVIYE * np.tanh(x / LIMITER_SEVIYE)          # kirpmadan yumusak sinir
+    a = array.array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    n = len(a)
+    ortalama = sum(a) / n
+    x = [v - ortalama for v in a]
+    rms = math.sqrt(sum(v * v for v in x) / n) + 1e-6
+    kazanc = min(8.0, HEDEF_RMS / rms)
+    L = LIMITER_SEVIYE
 
-    giris = min(80, x.size // 4)
-    cikis = min(320, x.size // 4)
-    if giris > 0:
-        x[:giris] *= np.linspace(0.0, 1.0, giris, dtype=np.float32)
-    if cikis > 0:
-        x[-cikis:] *= np.linspace(1.0, 0.0, cikis, dtype=np.float32)
+    giris = min(80, n // 4)
+    cikis = min(320, n // 4)
 
-    x = np.concatenate([x, np.zeros(int(SES_ORNEK_HIZI * 0.15), dtype=np.float32)])
-    return np.clip(x, -32767, 32767).astype(np.int16).tobytes()
+    cikti = array.array("h")
+    for i, v in enumerate(x):
+        y = L * math.tanh(v * kazanc / L)      # kirpmadan yumusak sinir
+        if giris > 0 and i < giris:
+            y *= i / giris
+        if cikis > 0 and i >= n - cikis:
+            y *= (n - 1 - i) / cikis
+        if y > 32767:
+            y = 32767
+        elif y < -32767:
+            y = -32767
+        cikti.append(int(y))
+
+    cikti.extend(array.array("h", [0]) * int(SES_ORNEK_HIZI * 0.15))
+    return cikti.tobytes()
 
 
 def pcm_fade_out_kirp(pcm: bytes, limit: int) -> bytes:
     limit = max(2, limit // 2 * 2)
-    x = np.frombuffer(pcm[:limit], dtype=np.int16).astype(np.float32)
-    n = min(1600, x.size)
-    if n > 0:
-        x[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
-    return x.astype(np.int16).tobytes()
+    a = array.array("h")
+    a.frombytes(pcm[:limit])
+    n = len(a)
+    m = min(1600, n)
+    for k in range(m):
+        idx = n - m + k
+        a[idx] = int(a[idx] * ((m - 1 - k) / m))
+    return a.tobytes()
 
 
 async def edge_mp3(metin: str) -> bytes:
@@ -514,7 +530,7 @@ async def sesi_uret(metin: str, limit: int) -> tuple:
         kullanilan = " ".join(cumleler[:-1])
         log_ekle("PANEL", "Cevap ESP tamponuna sigmadi, kisaltiliyor")
     if pcm and len(pcm) > limit:
-        pcm = pcm_fade_out_kirp(pcm, limit)
+        pcm = await asyncio.to_thread(pcm_fade_out_kirp, pcm, limit)
     return pcm, kullanilan
 
 
