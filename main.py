@@ -11,7 +11,7 @@ try:
 except Exception:
     genai = None
 
-app = FastAPI()
+app = FastAPI(title="Akilli Kapi Zili AI")
 
 TR_SAAT_DILIMI = timezone(timedelta(hours=3))
 
@@ -28,48 +28,55 @@ durum_verisi = {
     "baslik": "SISTEM HAZIR",
     "metin": "Hos geldiniz! Zile basabilirsiniz.",
     "ses_var": False,
+    "zil_aktif": False,
 }
 
 son_pcm_verisi = b""
 olay_gecmisi = []
 
 def kayit_ekle(tur: str, detay: str):
-    olay_gecmisi.insert(0, f"[{simdiki_saat()}] {tur}: {detay}")
-    del olay_gecmisi[15:]
+    olay_gecmisi.insert(0, {"saat": simdiki_saat(), "tur": tur, "detay": detay})
+    del olay_gecmisi[20:]
 
 async def metni_pcm_yap(metin: str) -> bytes:
-    communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
-    mp3_buf = io.BytesIO()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            mp3_buf.write(chunk["data"])
-    mp3_buf.seek(0)
+    try:
+        communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
+        mp3_buf = io.BytesIO()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                mp3_buf.write(chunk["data"])
+        mp3_buf.seek(0)
 
-    pcm_buf = io.BytesIO()
-    with av.open(mp3_buf, format="mp3") as container:
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
-        for frame in container.decode(audio=0):
-            for resampled in resampler.resample(frame):
-                pcm_buf.write(resampled.to_ndarray().tobytes())
-    return pcm_buf.getvalue()
+        pcm_buf = io.BytesIO()
+        with av.open(mp3_buf, format="mp3") as container:
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+            for frame in container.decode(audio=0):
+                for resampled in resampler.resample(frame):
+                    pcm_buf.write(resampled.to_ndarray().tobytes())
+        return pcm_buf.getvalue()
+    except Exception:
+        return b""
 
 def gemini_yanit_al(soru: str) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key or genai is None:
-        return f"Mesajiniz alindi: {soru}"
-    try:
-        client = genai.Client(api_key=api_key)
-        yanit = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=(
-                "Sen bir akilli kapi zili sesli asistanisin. "
-                "Kapiya gelen misafire veya ev sahibine kisa, net ve nazik Turkce yanit ver (en fazla 2 cumle). "
-                f"Mesaj: {soru}"
-            ),
-        )
-        return (yanit.text or "").strip() or f"Mesajiniz alindi: {soru}"
-    except Exception:
         return f"Mesajiniz iletildi: {soru}"
+    client = genai.Client(api_key=api_key)
+    for model_adi in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        try:
+            yanit = client.models.generate_content(
+                model=model_adi,
+                contents=(
+                    "Sen bir akilli kapi zili sesli asistanisin. "
+                    "Kapiya gelen misafire veya ev sahibine kisa, net ve nazik Turkce yanit ver (en fazla 2 cumle). "
+                    f"Mesaj: {soru}"
+                ),
+            )
+            if yanit and yanit.text:
+                return yanit.text.strip()
+        except Exception:
+            continue
+    return f"Mesajiniz alindi: {soru}"
 
 @app.get("/")
 def ana_sayfa():
@@ -78,7 +85,7 @@ def ana_sayfa():
 @app.get("/durum")
 def durum_getir():
     durum_verisi["saat"] = simdiki_saat()
-    return durum_verisi
+    return {**durum_verisi, "gecmis": olay_gecmisi}
 
 @app.post("/zil-cal")
 def zil_cal():
@@ -87,6 +94,7 @@ def zil_cal():
     durum_verisi["baslik"] = "ZILE BASILDI!"
     durum_verisi["metin"] = "Kapida biri var! Panelden yanit verebilirsiniz."
     durum_verisi["ses_var"] = False
+    durum_verisi["zil_aktif"] = True
     kayit_ekle("ZIL", "Kapida zile basildi")
     return {"ok": True, "id": durum_verisi["id"]}
 
@@ -99,7 +107,7 @@ async def anons_gonder(mesaj: str = Form(...)):
     global son_pcm_verisi
     temiz_mesaj = mesaj.strip()
     if not temiz_mesaj:
-        return {"ok": False}
+        return {"ok": False, "hata": "Bos mesaj"}
 
     pcm = await metni_pcm_yap(temiz_mesaj)
     son_pcm_verisi = pcm
@@ -108,15 +116,16 @@ async def anons_gonder(mesaj: str = Form(...)):
     durum_verisi["baslik"] = "EV SAHIBI MESAJI"
     durum_verisi["metin"] = tft_metin_temizle(temiz_mesaj)[:90]
     durum_verisi["ses_var"] = len(pcm) > 0
+    durum_verisi["zil_aktif"] = False
     kayit_ekle("ANONS", temiz_mesaj)
-    return {"ok": True, "mesaj": temiz_mesaj}
+    return {"ok": True, "mesaj": temiz_mesaj, "ses": len(pcm) > 0}
 
 @app.post("/metin-sor")
 async def metin_sor(soru: str = Form(...)):
     global son_pcm_verisi
     temiz_soru = soru.strip()
     if not temiz_soru:
-        return {"ok": False}
+        return {"ok": False, "hata": "Bos soru"}
 
     cevap = gemini_yanit_al(temiz_soru)
     pcm = await metni_pcm_yap(cevap)
@@ -126,70 +135,173 @@ async def metin_sor(soru: str = Form(...)):
     durum_verisi["baslik"] = "AI ASISTAN"
     durum_verisi["metin"] = tft_metin_temizle(cevap)[:90]
     durum_verisi["ses_var"] = len(pcm) > 0
+    durum_verisi["zil_aktif"] = False
     kayit_ekle("AI", f"{temiz_soru} -> {cevap}")
-    return {"ok": True, "cevap": cevap}
+    return {"ok": True, "cevap": cevap, "ses": len(pcm) > 0}
+
+HTML_PANEL = """<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Akıllı Kapı Zili AI</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    body { margin: 0; background: #090d16; color: #f1f5f9; padding: 16px; display: flex; justify-content: center; }
+    .wrap { width: 100%; max-width: 520px; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+    .title { font-size: 20px; font-weight: 700; color: #38bdf8; }
+    .badge { padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #064e3b; color: #34d399; }
+    .badge.alarm { background: #7f1d1d; color: #fca5a5; animation: pulse 1s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
+    .card { background: #111827; border: 1px solid #1f2937; border-radius: 16px; padding: 16px; margin-bottom: 14px; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+    .card.alarm-box { border-color: #ef4444; background: #1f1216; }
+    .sec-title { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: #94a3b8; margin: 0 0 12px 0; font-weight: 700; }
+    .status-main { font-size: 18px; font-weight: 700; color: #fff; margin-bottom: 4px; }
+    .status-sub { font-size: 14px; color: #cbd5e1; }
+    .quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+    button { border: none; border-radius: 12px; padding: 12px; font-size: 14px; font-weight: 600; cursor: pointer; transition: transform .08s, opacity .2s; }
+    button:active { transform: scale(.98); }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn-quick { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; text-align: left; }
+    .btn-primary { width: 100%; background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; }
+    .btn-ai { width: 100%; background: linear-gradient(135deg, #059669, #10b981); color: #fff; }
+    input[type=text] { width: 100%; padding: 13px; border-radius: 12px; border: 1px solid #334155; background: #090d16; color: #fff; font-size: 15px; margin-bottom: 10px; outline: none; }
+    input[type=text]:focus { border-color: #38bdf8; }
+    .toast { display: none; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 12px; background: #0f2942; border: 1px solid #0284c7; color: #bae6fd; }
+    .log-item { padding: 9px 0; border-bottom: 1px solid #1f2937; font-size: 13px; display: flex; gap: 8px; }
+    .log-item:last-child { border-bottom: none; }
+    .tag { font-weight: 700; color: #38bdf8; min-width: 52px; }
+    .tag.ZIL { color: #f87171; }
+    .tag.AI { color: #34d399; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="title">Akıllı Kapı Zili AI</div>
+      <div id="connBadge" class="badge">CANLI • --:--</div>
+    </div>
+
+    <div id="toast" class="toast"></div>
+
+    <div id="statusCard" class="card">
+      <div class="sec-title">Cihaz Ekran Durumu</div>
+      <div id="stBaslik" class="status-main">Yükleniyor...</div>
+      <div id="stMetin" class="status-sub">Sunucuya bağlanılıyor...</div>
+    </div>
+
+    <div class="card">
+      <div class="sec-title">Kapıya Sesli Anons Gönder</div>
+      <div class="quick-grid">
+        <button class="btn-quick" onclick="anonsGonder('Hoş geldiniz, hemen kapıyı açıyorum.')">🚪 Hemen açıyorum</button>
+        <button class="btn-quick" onclick="anonsGonder('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.')">📦 Kapıya bırakın</button>
+        <button class="btn-quick" onclick="anonsGonder('Şu an müsait değilim, daha sonra geliniz.')">⏳ Müsait değilim</button>
+        <button class="btn-quick" onclick="anonsGonder('Bir dakika bekleyin, geliyorum.')">👋 1 dk bekleyin</button>
+      </div>
+      <form onsubmit="event.preventDefault(); anonsGonder(this.mesaj.value, this);">
+        <input type="text" name="mesaj" placeholder="Kapı hoparlöründen okunacak mesajı yazın..." required>
+        <button type="submit" class="btn-primary">🔊 Kapı Hoparlöründen Oku</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="sec-title">Gemini AI Asistan Yanıtı</div>
+      <form onsubmit="event.preventDefault(); aiSor(this.soru.value, this);">
+        <input type="text" name="soru" placeholder="Örn: Kargocuya paketi nereye bırakmasını söyleyeyim?" required>
+        <button type="submit" class="btn-ai">✨ AI Yanıtla ve Kapıya Gönder</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="sec-title">Canlı Olay Geçmişi</div>
+      <div id="logList">Henüz kayıt yok.</div>
+    </div>
+  </div>
+
+  <script>
+    function bildirimGoster(metin) {
+      const t = document.getElementById('toast');
+      t.textContent = metin;
+      t.style.display = 'block';
+      setTimeout(() => { t.style.display = 'none'; }, 3500);
+    }
+
+    async function durumYenile() {
+      try {
+        const res = await fetch('/durum');
+        const d = await res.json();
+        document.getElementById('stBaslik').textContent = d.baslik;
+        document.getElementById('stMetin').textContent = d.metin;
+
+        const badge = document.getElementById('connBadge');
+        const card = document.getElementById('statusCard');
+        if (d.zil_aktif) {
+          badge.textContent = '🔔 ZİL ÇALIYOR • ' + d.saat;
+          badge.classList.add('alarm');
+          card.classList.add('alarm-box');
+        } else {
+          badge.textContent = 'CANLI • ' + d.saat;
+          badge.classList.remove('alarm');
+          card.classList.remove('alarm-box');
+        }
+
+        const logList = document.getElementById('logList');
+        if (d.gecmis && d.gecmis.length > 0) {
+          logList.innerHTML = d.gecmis.map(item =>
+            `<div class="log-item"><span class="tag ${item.tur}">[${item.saat}] ${item.tur}</span><span>${item.detay}</span></div>`
+          ).join('');
+        }
+      } catch (e) {}
+    }
+
+    async function anonsGonder(mesaj, formEl) {
+      if (!mesaj || !mesaj.trim()) return;
+      const btn = formEl ? formEl.querySelector('button') : null;
+      if (btn) { btn.disabled = true; btn.textContent = 'Gönderiliyor...'; }
+      try {
+        const fd = new FormData();
+        fd.append('mesaj', mesaj);
+        const res = await fetch('/anons', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (data.ok) {
+          bildirimGoster('Kapıya iletildi: ' + mesaj);
+          if (formEl) formEl.reset();
+          durumYenile();
+        }
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '🔊 Kapı Hoparlöründen Oku'; }
+      }
+    }
+
+    async function aiSor(soru, formEl) {
+      if (!soru || !soru.trim()) return;
+      const btn = formEl.querySelector('button');
+      btn.disabled = true;
+      btn.textContent = 'AI Düşünüyor...';
+      try {
+        const fd = new FormData();
+        fd.append('soru', soru);
+        const res = await fetch('/metin-sor', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (data.ok) {
+          bildirimGoster('AI Yanıtı Kapıya Okundu: ' + data.cevap);
+          formEl.reset();
+          durumYenile();
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '✨ AI Yanıtla ve Kapıya Gönder';
+      }
+    }
+
+    durumYenile();
+    setInterval(durumYenile, 2000);
+  </script>
+</body>
+</html>
+"""
 
 @app.get("/panel", response_class=HTMLResponse)
 def panel_sayfasi():
-    kayit_html = "".join(f"<li>{k}</li>" for k in olay_gecmisi) or "<li>Henuz kayit yok.</li>"
-    return f"""
-    <!DOCTYPE html>
-    <html lang="tr">
-    <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>Akilli Kapi Zili AI Panel</title>
-      <style>
-        body {{ font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }}
-        .card {{ background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 14px; border: 1px solid #334155; }}
-        h2 {{ margin-top: 0; color: #38bdf8; font-size: 20px; }}
-        h3 {{ margin-top: 0; color: #94a3b8; font-size: 15px; }}
-        input[type=text] {{ width: 100%; box-sizing: border-box; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 15px; margin-bottom: 10px; }}
-        button {{ width: 100%; padding: 12px; border: none; border-radius: 8px; font-size: 15px; font-weight: bold; cursor: pointer; margin-bottom: 8px; }}
-        .btn-blue {{ background: #0284c7; color: #fff; }}
-        .btn-green {{ background: #16a34a; color: #fff; }}
-        .btn-gray {{ background: #334155; color: #e2e8f0; }}
-        ul {{ padding-left: 18px; margin: 0; font-size: 14px; line-height: 1.6; }}
-      </style>
-    </head>
-    <body>
-      <div class="card">
-        <h2>Akilli Kapi Zili Kontrol Paneli</h2>
-        <div><b>Son Durum:</b> {durum_verisi['baslik']} ({durum_verisi['saat']})</div>
-        <div style="color:#cbd5e1; margin-top:4px;">{durum_verisi['metin']}</div>
-      </div>
-
-      <div class="card">
-        <h3>Hizli Sesli Anons Gonder</h3>
-        <button class="btn-gray" onclick="gonder('/anons','mesaj','Hos geldiniz, hemen kapiyi aciyorum.')">Hos geldiniz, hemen kapiyi aciyorum</button>
-        <button class="btn-gray" onclick="gonder('/anons','mesaj','Kargoyu kapinin onune birakabilirsiniz, tesekkurler.')">Kargoyu kapi onune birakin</button>
-        <form onsubmit="event.preventDefault(); gonder('/anons','mesaj',this.mesaj.value); this.reset();">
-          <input type="text" name="mesaj" placeholder="Kapiya sesli okunacak ozel mesaj yazin..." required>
-          <button type="submit" class="btn-blue">Kapi Hoparlorunden Oku</button>
-        </form>
-      </div>
-
-      <div class="card">
-        <h3>Gemini AI Asistana Sor</h3>
-        <form onsubmit="event.preventDefault(); gonder('/metin-sor','soru',this.soru.value); this.reset();">
-          <input type="text" name="soru" placeholder="Ornek: Kargocuya ne soylemeliyim?" required>
-          <button type="submit" class="btn-green">AI Yanitla ve Kapiya Gonder</button>
-        </form>
-      </div>
-
-      <div class="card">
-        <h3>Son Olay Kayitlari</h3>
-        <ul>{kayit_html}</ul>
-      </div>
-
-      <script>
-        async function gonder(url, alan, deger) {{
-          const fd = new FormData();
-          fd.append(alan, deger);
-          await fetch(url, {{ method: 'POST', body: fd }});
-          location.reload();
-        }}
-      </script>
-    </body>
-    </html>
-    """
+    return HTML_PANEL
