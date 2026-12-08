@@ -236,13 +236,6 @@ async def ana_sayfa():
   .btn-misafir { background: linear-gradient(135deg, #38bdf8, #0284c7); color: #04101d; }
   .btn-acil { background: linear-gradient(135deg, #ef4444, #b91c1c); color: #fff; }
 
-  .presets { display: flex; flex-wrap: wrap; gap: 8px; }
-  .chip {
-    background: #1e293b; color: #e2e8f0; border: 1px solid #334155;
-    border-radius: 999px; padding: 7px 12px; font-size: 12px; cursor: pointer;
-  }
-  .chip:hover { border-color: var(--accent); color: var(--accent); }
-
   .moods { display: flex; gap: 8px; margin-bottom: 10px; }
   .mood-btn {
     flex: 1; padding: 9px; border-radius: 11px; border: 1px solid #334155;
@@ -264,7 +257,7 @@ async def ana_sayfa():
 
   .log-box {
     background: #050810; border: 1px solid #1e293b; border-radius: 12px;
-    padding: 12px; height: 260px; overflow-y: auto;
+    padding: 12px; height: 280px; overflow-y: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
   }
   .log-item { padding: 7px 0; border-bottom: 1px solid #0f172a; line-height: 1.45; }
@@ -299,15 +292,6 @@ async def ana_sayfa():
       <button class="btn btn-zil" onclick="komut('/zil', {})"><span>🔔</span><span>Kapı Zili</span></button>
       <button class="btn btn-misafir" onclick="hizliAnons('Hoş geldiniz! Sentio ev koruyucusu sizi selamlıyor.', 'MUTLU')"><span>👋</span><span>Misafir Karşıla</span></button>
       <button class="btn btn-acil" onclick="komut('/acil', {})"><span>🚨</span><span>Acil Alarm</span></button>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-title">Hızlı Kapı Anonsları</div>
-    <div class="presets">
-      <button class="chip" onclick="hizliAnons('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.', 'NORMAL')">📦 Kargoyu Kapıya Bırak</button>
-      <button class="chip" onclick="hizliAnons('Hemen kapıya bakıyorum, lütfen bir saniye bekleyin.', 'MUTLU')">🚪 Hemen Geliyorum</button>
-      <button class="chip" onclick="hizliAnons('Şu an evde kimse yok, daha sonra tekrar uğrayabilirsiniz.', 'UYKU')">🌙 Evde Kimse Yok</button>
     </div>
   </div>
 
