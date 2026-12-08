@@ -2,6 +2,7 @@ import os
 import re
 import io
 import wave
+import time
 import asyncio
 import subprocess
 from datetime import datetime, timezone, timedelta
@@ -27,6 +28,8 @@ durum = {
 son_pcm_veri = b""
 loglar = []
 sohbet_gecmisi = []
+aktif_modeller_cache = []
+cache_zamani = 0.0
 
 
 def tr_simdi() -> datetime:
@@ -62,6 +65,83 @@ def metin_temizle(metin: str) -> str:
     temiz = re.sub(r"\b0\d{3}\b", "", metin)
     temiz = re.sub(r"[^\w\s.,!?çğıöşüÇĞİÖŞÜ'\"-]", "", temiz)
     return re.sub(r"\s+", " ", temiz).strip()
+
+
+def kullanilabilir_modelleri_al() -> list[str]:
+    global aktif_modeller_cache, cache_zamani
+    simdi = time.monotonic()
+    if aktif_modeller_cache and (simdi - cache_zamani < 1800):
+        return aktif_modeller_cache
+
+    bulunan = []
+    try:
+        for m in client.models.list():
+            ad = (getattr(m, "name", "") or "").replace("models/", "")
+            if not ad:
+                continue
+            if any(k in ad.lower() for k in ["embedding", "imagen", "veo", "aqa", "tts"]):
+                continue
+            if "gemini" in ad.lower():
+                bulunan.append(ad)
+    except Exception as e:
+        log_ekle("HATA", f"Model listesi alinamadi: {str(e)[:100]}")
+
+    # Oncelik sirasi: flash-lite / flash varyantlari once
+    oncelik = [
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-2.5-flash",
+        "gemini-1.5-flash",
+    ]
+    sirali = []
+    for p in oncelik:
+        for b in bulunan:
+            if p in b and b not in sirali:
+                sirali.append(b)
+    for b in bulunan:
+        if b not in sirali:
+            sirali.append(b)
+
+    if not sirali:
+        sirali = ["gemini-3.5-flash", "gemini-2.5-flash-lite"]
+
+    aktif_modeller_cache = sirali[:6]
+    cache_zamani = simdi
+    log_ekle("PANEL", f"Aktif modeller: {', '.join(aktif_modeller_cache[:3])}")
+    return aktif_modeller_cache
+
+
+def model_cagir_guvenli(contents, config: types.GenerateContentConfig) -> tuple[str, str]:
+    modeller = kullanilabilir_modelleri_al()
+    for model_adi in modeller:
+        for deneme in range(2):
+            try:
+                yanit = client.models.generate_content(
+                    model=model_adi,
+                    contents=contents,
+                    config=config,
+                )
+                metin = metin_temizle(yanit.text or "")
+                if metin:
+                    return model_adi, metin
+                break
+            except Exception as e:
+                hata_str = str(e)
+                if "429" in hata_str or "RESOURCE_EXHAUSTED" in hata_str:
+                    if deneme == 0:
+                        time.sleep(1.5)
+                        continue
+                    log_ekle("HATA", f"Kota ({model_adi}): limit doldu, diger modele geciliyor")
+                    break
+                if "404" in hata_str or "NOT_FOUND" in hata_str:
+                    log_ekle("HATA", f"Model kapali ({model_adi}), listeden cikariliyor")
+                    if model_adi in aktif_modeller_cache:
+                        aktif_modeller_cache.remove(model_adi)
+                    break
+                log_ekle("HATA", f"API ({model_adi}): {hata_str[:120]}")
+                break
+    return "", ""
 
 
 async def metni_pcm_yap(metin: str) -> bytes:
@@ -119,26 +199,14 @@ async def metni_pcm_yap(metin: str) -> bytes:
 
 
 def sesi_metne_cevir(wav_veri: bytes) -> str:
-    for model_adi in ["gemini-3.5-flash", "gemini-2.5-flash"]:
-        try:
-            ayar = {"temperature": 0.1, "max_output_tokens": 300}
-            if "2.5" in model_adi:
-                ayar["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-
-            yanit = client.models.generate_content(
-                model=model_adi,
-                contents=[
-                    types.Part.from_bytes(data=wav_veri, mime_type="audio/wav"),
-                    "Bu ses kaydinda kullanicinin soyledigi Turkce cumleyi hic yorum eklemeden, sadece duz metin olarak yaz.",
-                ],
-                config=types.GenerateContentConfig(**ayar),
-            )
-            metin = metin_temizle(yanit.text or "")
-            if metin:
-                return metin
-        except Exception as e:
-            log_ekle("HATA", f"Ses cozme ({model_adi}): {str(e)[:120]}")
-    return ""
+    _, metin = model_cagir_guvenli(
+        contents=[
+            types.Part.from_bytes(data=wav_veri, mime_type="audio/wav"),
+            "Bu ses kaydinda kullanicinin soyledigi Turkce cumleyi hic yorum eklemeden, sadece duz metin olarak yaz.",
+        ],
+        config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=300),
+    )
+    return metin
 
 
 def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
@@ -161,33 +229,33 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
         f"Cumleyi asla yarim birakma; yildiz, markdown veya emoji kullanma." + gecmis_metin
     )
 
-    for model_adi in ["gemini-2.5-flash", "gemini-3.5-flash"]:
-        try:
-            ayar_param = {
-                "system_instruction": sistem_komutu,
-                "max_output_tokens": 900,
-                "temperature": 0.6,
-                "tools": [{"google_search": {}}],
-            }
-            if "2.5" in model_adi:
-                ayar_param["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+    # Once Google Search ile dene; desteklemeyen model olursa aramasiz dene
+    model_adi, cevap = model_cagir_guvenli(
+        contents=soru_metni,
+        config=types.GenerateContentConfig(
+            system_instruction=sistem_komutu,
+            max_output_tokens=900,
+            temperature=0.6,
+            tools=[{"google_search": {}}],
+        ),
+    )
+    if not cevap:
+        model_adi, cevap = model_cagir_guvenli(
+            contents=soru_metni,
+            config=types.GenerateContentConfig(
+                system_instruction=sistem_komutu,
+                max_output_tokens=900,
+                temperature=0.6,
+            ),
+        )
 
-            yanit = client.models.generate_content(
-                model=model_adi,
-                contents=soru_metni,
-                config=types.GenerateContentConfig(**ayar_param),
-            )
-            metin = metin_temizle(yanit.text or "")
-            if metin:
-                sohbet_gecmisi.append(f"Kullanici: {soru_metni} -> Sentio: {metin}")
-                if len(sohbet_gecmisi) > 6:
-                    sohbet_gecmisi.pop(0)
-                return model_adi, metin
-        except Exception as e:
-            log_ekle("HATA", f"Yanit ({model_adi}): {str(e)[:120]}")
-            continue
+    if cevap:
+        sohbet_gecmisi.append(f"Kullanici: {soru_metni} -> Sentio: {cevap}")
+        if len(sohbet_gecmisi) > 6:
+            sohbet_gecmisi.pop(0)
+        return model_adi, cevap
 
-    return "yedek", "Su an baglantida kisa bir gecikme var, tekrar sorabilir misin?"
+    return "yedek", "API kotasi su an dolu, birkac saniye sonra tekrar dener misin?"
 
 
 @app.get("/", response_class=HTMLResponse)
