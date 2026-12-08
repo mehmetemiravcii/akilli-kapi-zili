@@ -7,6 +7,11 @@ import edge_tts
 import av
 
 try:
+    from gtts import gTTS
+except Exception:
+    gTTS = None
+
+try:
     from google import genai
 except Exception:
     genai = None
@@ -39,14 +44,31 @@ def kayit_ekle(tur: str, detay: str):
     del olay_gecmisi[20:]
 
 async def metni_pcm_yap(metin: str) -> bytes:
+    mp3_buf = io.BytesIO()
+
+    # 1. Oncelik: Edge TTS
     try:
         communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
-        mp3_buf = io.BytesIO()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 mp3_buf.write(chunk["data"])
-        mp3_buf.seek(0)
+    except Exception:
+        mp3_buf = io.BytesIO()
 
+    # 2. Yedek: Bulut IP engeline karsi Google TTS (gTTS)
+    if mp3_buf.getbuffer().nbytes == 0 and gTTS is not None:
+        try:
+            mp3_buf = io.BytesIO()
+            tts = gTTS(text=metin, lang="tr")
+            tts.write_to_fp(mp3_buf)
+        except Exception:
+            return b""
+
+    if mp3_buf.getbuffer().nbytes == 0:
+        return b""
+
+    mp3_buf.seek(0)
+    try:
         pcm_buf = io.BytesIO()
         with av.open(mp3_buf, format="mp3") as container:
             resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
@@ -265,7 +287,7 @@ HTML_PANEL = """<!DOCTYPE html>
         const res = await fetch('/anons', { method: 'POST', body: fd });
         const data = await res.json();
         if (data.ok) {
-          bildirimGoster('Kapıya iletildi: ' + mesaj);
+          bildirimGoster((data.ses ? '🔊 Sesle iletildi: ' : '📺 Ekrana iletildi: ') + mesaj);
           if (formEl) formEl.reset();
           durumYenile();
         }
@@ -285,7 +307,7 @@ HTML_PANEL = """<!DOCTYPE html>
         const res = await fetch('/metin-sor', { method: 'POST', body: fd });
         const data = await res.json();
         if (data.ok) {
-          bildirimGoster('AI Yanıtı Kapıya Okundu: ' + data.cevap);
+          bildirimGoster((data.ses ? '🔊 AI Sesle Okudu: ' : '📺 AI Ekrana Yazdı: ') + data.cevap);
           formEl.reset();
           durumYenile();
         }
