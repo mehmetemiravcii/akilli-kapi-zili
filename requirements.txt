@@ -1,11 +1,6 @@
 fastapi
 uvicorn
-requests
-gTTS
+python-multipart
+edge-tts
 av
 google-genai
-tavily-python
-edge-tts
-pydantic
-python-multipart
-aiohttp
