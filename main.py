@@ -94,6 +94,7 @@ model_bekleme = {}              # model adi -> kota cooldown bitis zamani
 olu_modeller = set()            # 404 veren (kapanmis) modeller, kalici atlanir
 hava_cache = {}                 # sehir -> (zaman, ozet metni)
 son_hata_turu = ""
+son_arama_kullanildi = False    # son model cagrisinda Google aramasi gercekten calisti mi
 
 
 # ==================== YARDIMCILAR ====================
@@ -238,11 +239,22 @@ def modelleri_listele() -> list:
     return aktif_modeller_cache
 
 
+def aramayi_kullandi_mi(yanit) -> bool:
+    try:
+        gm = yanit.candidates[0].grounding_metadata
+        if gm is None:
+            return False
+        return bool(getattr(gm, "web_search_queries", None) or getattr(gm, "grounding_chunks", None))
+    except Exception:
+        return False
+
+
 def model_cagir(contents, sistem=None, arama=False, max_token=700,
                 sicaklik=0.5, stt=False) -> tuple:
     """(model_adi, temiz_metin) dondurur. Basarisizsa ('', '')."""
-    global son_hata_turu
+    global son_hata_turu, son_arama_kullanildi
     son_hata_turu = ""
+    son_arama_kullanildi = False
     if client is None:
         son_hata_turu = "anahtar"
         log_ekle("HATA", "GEMINI_API_KEY tanimli degil")
@@ -254,6 +266,9 @@ def model_cagir(contents, sistem=None, arama=False, max_token=700,
     if not sira:
         # hepsi dinleniyorsa en erken bitecek olani dene
         sira = sorted(modeller, key=lambda m: model_bekleme.get(m, 0))[:2]
+    if arama:
+        # arama gerektiren sorularda buyuk flash modeller once (lite modeller aramada zayif)
+        sira = sorted(sira, key=lambda m: 1 if "lite" in m.lower() else 0)
 
     for model_adi in sira[:MODEL_DENEME_SAYISI]:
         if time.monotonic() - baslangic > MODEL_ZAMAN_BUTCESI:
@@ -287,6 +302,7 @@ def model_cagir(contents, sistem=None, arama=False, max_token=700,
                 if metin:
                     if not stt:
                         metin = son_cumleye_kirp(metin)
+                    son_arama_kullanildi = arama and aramayi_kullandi_mi(yanit)
                     return model_adi, metin
                 log_ekle("HATA", f"Bos yanit ({model_adi}), siradaki modele geciliyor")
                 break
@@ -325,10 +341,11 @@ HAVA_REGEX = re.compile(
     r"(hava|sıcaklık|sicaklik|derece|yağmur|yagmur|yağış|yagis|rüzgar|ruzgar|"
     r"şemsiye|semsiye|nem|mont|soğuk|soguk|sıcak|sicak)",
 )
-GUNCEL_REGEX = re.compile(
-    r"(haber|son dakika|güncel|guncel|dolar|euro|sterlin|altın|altin|borsa|bitcoin|"
-    r"maç|mac |skor|puan durumu|seçim|secim|fiyat|kaç lira|kac lira|deprem|bugün ne oldu|"
-    r"kim kazandı|kim kazandi)",
+# Aramaya gerek olmayan basit sorular: saat/tarih, selamlasma, tesekkur
+BASIT_REGEX = re.compile(
+    r"(saat kaç|saat kac|günlerden ne|gunlerden ne|bugün ayın|bugun ayin|hangi gün|hangi gun|"
+    r"tarih|merhaba|selam|nasılsın|nasilsin|teşekkür|tesekkur|sağ ol|sag ol|günaydın|gunaydin|"
+    r"iyi geceler|adın ne|adin ne|kimsin|sen kimsin)",
 )
 SEHIR_YOK_SOZLER = {
     "hava", "bugün", "bugun", "yarın", "yarin", "şu", "bu", "bana", "sentio", "acaba",
@@ -353,8 +370,8 @@ def hava_sorusu_mu(soru: str) -> bool:
     return bool(HAVA_REGEX.search(kucuk_tr(soru)))
 
 
-def guncel_bilgi_sorusu_mu(soru: str) -> bool:
-    return bool(GUNCEL_REGEX.search(kucuk_tr(soru)))
+def basit_soru_mu(soru: str) -> bool:
+    return bool(BASIT_REGEX.search(kucuk_tr(soru)))
 
 
 def sehir_bul(soru: str) -> tuple:
@@ -727,7 +744,7 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
         "Tarih, gün veya saat sorulursa yalnızca bu bilgiyi kullan. "
         "Cevabı en fazla 2 veya 3 kısa, tam ve akıcı Türkçe cümleyle ver; cümleyi asla yarım bırakma. "
         "Yıldız, diyez, markdown, emoji, parantez, köşeli parantez ve zaman damgası kullanma. "
-        "Sıcaklık için rakam ve derece kelimesini kullan. Bilmediğin şeyi uydurma."
+        "Sıcaklık için rakam ve derece kelimesini kullan."
     )
     if hava:
         sistem += (" Aşağıdaki canlı hava verisi gerçektir. Hava sorusunu yalnızca bu veriye dayanarak "
@@ -738,14 +755,51 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
                    "kısaca söyle ve biraz sonra tekrar sormasını öner.")
     sistem += gecmis
 
-    # Google Search ayri kota kullanir: sadece gercekten guncel bilgi gereken sorularda ac
-    arama = (not hava_mi) and guncel_bilgi_sorusu_mu(soru)
-    model_adi, cevap = model_cagir(soru, sistem=sistem, arama=arama, max_token=500, sicaklik=0.5)
-    if not cevap and arama:
+    # Saat/tarih, selamlasma ve hava disindaki her soruda Google Search acik
+    arama = (not hava_mi) and (not basit_soru_mu(soru))
+    model_adi, cevap = "", ""
+
+    if arama:
+        sistem_arama = sistem + (
+            " Maç sonucu, skor, hakem, takım, kişi, olay, haber, fiyat, kur ve benzeri güncel ya da "
+            "gerçek dünya bilgisi gereken her soruda cevap vermeden önce mutlaka Google Search ile ara. "
+            "Cevabı yalnızca arama sonuçlarındaki bilgiye dayandır. Aramada bulamazsan 'bunu doğrulayamadım' "
+            "de; skor, isim, tarih veya olay uydurma. Kullanıcı bir takip sorusu sorduysa önceki konuşmadaki "
+            "konuyu hatırla ve arama sorgusuna ekle."
+        )
+        model_adi, cevap = model_cagir(soru, sistem=sistem_arama, arama=True, max_token=500, sicaklik=0.3)
+
+        if cevap and not son_arama_kullanildi:
+            # model aramayi atladi: bir kez zorlayarak tekrar dene
+            log_ekle("PANEL", "Model aramayi atladi, arama zorlaniyor")
+            zorla = ("Bu soruyu cevaplamadan önce mutlaka Google Search ile ara ve güncel sonuca göre cevapla. "
+                     "Önceki konuşmayı da dikkate al. Soru: " + soru)
+            m2, c2 = model_cagir(zorla, sistem=sistem_arama, arama=True, max_token=500, sicaklik=0.3)
+            if c2:
+                model_adi, cevap = m2, c2
+
+        if cevap:
+            if son_arama_kullanildi:
+                log_ekle("PANEL", "Google aramasi kullanildi")
+            else:
+                log_ekle("PANEL", "Arama sonucu yok, cevap modelin kendi bilgisinden")
+
+        if not cevap:
+            # arama kotasi/hatasi: aramasiz dene ama uydurmasini yasakla
+            sistem_aramasiz = sistem + (
+                " Şu an internet araması kullanılamıyor. Güncel olay, maç sonucu, skor, haber, fiyat gibi "
+                "doğrulayamayacağın bilgileri asla uydurma; bilmediğini veya doğrulayamadığını açıkça söyle."
+            )
+            model_adi, cevap = model_cagir(soru, sistem=sistem_aramasiz, arama=False, max_token=500, sicaklik=0.4)
+    else:
         model_adi, cevap = model_cagir(soru, sistem=sistem, arama=False, max_token=500, sicaklik=0.5)
 
     if cevap:
-        sohbet_gecmisi.append(f"Kullanıcı: {soru[:160]} -> Sentio: {cevap[:200]}")
+        # Aramasiz uretilmis olasi uydurma cevaplar gecmisi bozmasin
+        if (not arama) or son_arama_kullanildi:
+            sohbet_gecmisi.append(f"Kullanıcı: {soru[:160]} -> Sentio: {cevap[:200]}")
+        else:
+            sohbet_gecmisi.append(f"Kullanıcı: {soru[:160]}")
         while len(sohbet_gecmisi) > 6:
             sohbet_gecmisi.pop(0)
         return model_adi, cevap
