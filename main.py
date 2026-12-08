@@ -17,7 +17,6 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else genai.Client()
 
 MODEL_LISTESI = [
-    "gemini-3.5-flash",
     "gemini-2.5-flash",
     "gemini-2.0-flash",
 ]
@@ -35,9 +34,13 @@ loglar = []
 sohbet_gecmisi = []
 
 
-def tr_saat() -> str:
+def tr_simdi() -> datetime:
     tz = timezone(timedelta(hours=3))
-    return datetime.now(tz).strftime("%H:%M")
+    return datetime.now(tz)
+
+
+def tr_saat() -> str:
+    return tr_simdi().strftime("%H:%M")
 
 
 def log_ekle(tur: str, mesaj: str):
@@ -61,7 +64,9 @@ def wav_standartlastir(ham_veri: bytes) -> bytes:
 
 
 def metin_temizle(metin: str) -> str:
-    temiz = re.sub(r"[^\w\s.,!?çğıöşüÇĞİÖŞÜ'\"-]", "", metin)
+    # Modelin sizdirdigi 0004, 0016 gibi zaman damgasi etiketlerini ve markdown karakterlerini temizle
+    temiz = re.sub(r"\b0\d{3}\b", "", metin)
+    temiz = re.sub(r"[^\w\s.,!?çğıöşüÇĞİÖŞÜ'\"-]", "", temiz)
     return re.sub(r"\s+", " ", temiz).strip()
 
 
@@ -120,14 +125,17 @@ async def metni_pcm_yap(metin: str) -> bytes:
 
 
 def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
+    simdi = tr_simdi().strftime("%d.%m.%Y %H:%M")
     gecmis_metin = ""
     if sohbet_gecmisi:
         gecmis_metin = " Onceki konusma ozeti: " + " | ".join(sohbet_gecmisi[-4:])
 
     sistem_komutu = (
-        "Sen Sentio adinda samimi, esprili, zeki ve dogal konusan bir akilli kapi zili ve ev asistanisin. "
-        "Kullanicinin sesli sorusuna 1 ile 3 tam, akici Turkce cumleyle cevap ver. "
-        "Cumleyi asla yarim birakma; yildiz, markdown veya emoji kullanma." + gecmis_metin
+        f"Sen Sentio adinda samimi, zeki ve dogal konusan bir akilli kapi zili ve ev asistanisin. "
+        f"Su anki gercek tarih ve saat: {simdi} (Turkiye saati). "
+        f"Hava durumu, saat, guncel haber veya bilgi sorulursa mutlaka Google Search aracini kullan ve gercek veriyi soyle; asla tahmin yurutmek yok. "
+        f"Kullanicinin sesli sorusuna 1 veya 2 tam, akici Turkce cumleyle cevap ver. "
+        f"Cumleyi asla yarim birakma; yildiz, markdown veya emoji kullanma." + gecmis_metin
     )
 
     son_hata = ""
@@ -135,8 +143,9 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
         try:
             ayar_param = {
                 "system_instruction": sistem_komutu,
-                "max_output_tokens": 1000,
-                "temperature": 0.75,
+                "max_output_tokens": 900,
+                "temperature": 0.6,
+                "tools": [{"google_search": {}}],
             }
             if "2.5" in model_adi:
                 ayar_param["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
@@ -145,7 +154,7 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
                 model=model_adi,
                 contents=[
                     types.Part.from_bytes(data=wav_veri, mime_type="audio/wav"),
-                    "Kullanicinin sesini dinle ve dogal Turkce ile tam cumle kurarak cevap ver.",
+                    "Kullanicinin sesini dinle, gerekiyorsa Google Search ile guncel bilgiyi kontrol et ve dogal Turkce ile cevap ver.",
                 ],
                 config=types.GenerateContentConfig(**ayar_param),
             )
