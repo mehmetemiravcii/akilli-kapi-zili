@@ -87,9 +87,9 @@ async def metni_pcm_yap(metin: str) -> bytes:
         pcm_parcalar = []
         for kare in giris.decode(audio=0):
             for yeni_kare in resampler.resample(kare):
-                pcm_parcalar.append(bytes(yeni_kare.planes[0]))
+                pcm_parcalar.append(yeni_kare.to_ndarray().tobytes())
         for yeni_kare in resampler.resample(None):
-            pcm_parcalar.append(bytes(yeni_kare.planes[0]))
+            pcm_parcalar.append(yeni_kare.to_ndarray().tobytes())
         return b"".join(pcm_parcalar)
     except Exception:
         pass
