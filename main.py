@@ -1,22 +1,64 @@
 import os
 import re
 import io
+import json
 import wave
 import time
 import asyncio
+import threading
 import subprocess
+import unicodedata
+import urllib.parse
+import urllib.request
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
+
+import numpy as np
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 import edge_tts
 from google import genai
 from google.genai import types
 
-app = FastAPI(title="Sentio AI - Akilli Kapi Zili")
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else genai.Client()
+# ==================== AYARLAR ====================
+GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
+SES_ORNEK_HIZI = 16000
+HEDEF_RMS = 6500.0          # konusma ses seviyesi (yuksek ama temiz)
+LIMITER_SEVIYE = 30000.0    # yumusak limiter tavani
+VARSAYILAN_SEHIR = ("Gaziantep", 37.0662, 37.3833)
+
+YASAKLI_MODEL_KELIMELERI = (
+    "embedding", "imagen", "veo", "aqa", "tts", "image", "live", "audio",
+    "robotics", "computer", "research", "vision",
+)
+YEDEK_MODELLER = [
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+]
+
+GUNLER = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
+AYLAR = ["", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
+         "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"]
+
+HAVA_KODLARI = {
+    0: "açık", 1: "genellikle açık", 2: "parçalı bulutlu", 3: "kapalı",
+    45: "sisli", 48: "kırağılı sisli",
+    51: "hafif çiseleyen yağmurlu", 53: "çiseleyen yağmurlu", 55: "yoğun çiseleyen yağmurlu",
+    56: "dondurucu çisenti", 57: "yoğun dondurucu çisenti",
+    61: "hafif yağmurlu", 63: "yağmurlu", 65: "şiddetli yağmurlu",
+    66: "dondurucu yağmurlu", 67: "şiddetli dondurucu yağmurlu",
+    71: "hafif karlı", 73: "karlı", 75: "yoğun karlı", 77: "kar taneli",
+    80: "hafif sağanaklı", 81: "sağanaklı", 82: "şiddetli sağanaklı",
+    85: "hafif kar sağanaklı", 86: "yoğun kar sağanaklı",
+    95: "gök gürültülü fırtınalı", 96: "dolulu fırtınalı", 99: "şiddetli dolulu fırtınalı",
+}
+
+# ==================== DURUM ====================
 durum = {
     "id": 1,
     "tur": "HAZIR",
@@ -26,27 +68,79 @@ durum = {
 }
 
 son_pcm_veri = b""
+pcm_kilidi = threading.Lock()
+pcm_islem_devam = False
+esp_pcm_limit = 200000          # ESP'nin bildirdigi tampon kapasitesi (bayt)
 loglar = []
 sohbet_gecmisi = []
 aktif_modeller_cache = []
 cache_zamani = 0.0
+model_bekleme = {}              # model adi -> kota cooldown bitis zamani
+son_hata_turu = ""
 
 
+# ==================== YARDIMCILAR ====================
 def tr_simdi() -> datetime:
-    tz = timezone(timedelta(hours=3))
-    return datetime.now(tz)
+    return datetime.now(timezone(timedelta(hours=3)))
 
 
 def tr_saat() -> str:
     return tr_simdi().strftime("%H:%M")
 
 
+def tarih_saat_yazisi() -> str:
+    s = tr_simdi()
+    return f"{s.day} {AYLAR[s.month]} {s.year} {GUNLER[s.weekday()]}, saat {s.strftime('%H:%M')}"
+
+
 def log_ekle(tur: str, mesaj: str):
+    mesaj = str(mesaj)[:300]
     kayit = {"saat": tr_saat(), "tur": tur, "mesaj": mesaj}
     loglar.insert(0, kayit)
-    if len(loglar) > 35:
+    while len(loglar) > 40:
         loglar.pop()
     print(f"[{kayit['saat']}] {tur}: {mesaj}", flush=True)
+
+
+def ascii_ekran(metin: str) -> str:
+    """ESP32 ekran fontu Turkce karakter cizemez."""
+    cevrim = str.maketrans("çğıöşüÇĞİÖŞÜâîûÂÎÛ", "cgiosuCGIOSUaiuAIU")
+    return str(metin).translate(cevrim).encode("ascii", "ignore").decode("ascii")
+
+
+def metin_temizle(metin: str, stt: bool = False) -> str:
+    if not metin:
+        return ""
+    t = unicodedata.normalize("NFKC", str(metin))
+    t = re.sub(r"https?://\S+|www\.\S+", " ", t)
+    t = re.sub(r"\[[^\]]*\]|\{[^}]*\}|<[^>]*>", " ", t)
+    if stt:
+        # ses transkriptindeki zaman damgalari: 00:04, 1:23:45 ...
+        t = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?\b", " ", t)
+    t = re.sub(r"\b0\d{3}\b", " ", t)                      # 0004 gibi etiketler
+    t = re.sub(r"^\s*Sentio\s*:\s*", "", t, flags=re.I)
+    t = t.replace("°C", " derece").replace("°", " derece")
+    t = re.sub(r"%\s*(\d+)", r"yüzde \1", t)
+    t = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", r"yüzde \1", t)
+    t = re.sub(r"\bkm\s*/\s*(?:sa|h|s)\b", " kilometre", t, flags=re.I)
+    t = re.sub(r"(?<![\w])-(\d)", r"eksi \1", t)
+    t = re.sub(r"[*_#`~>|\\^=+/()]", " ", t)
+    t = re.sub(r"[^\w\s.,!?:;'\"\-]", " ", t)               # emoji ve ozel karakterler
+    t = t.replace("_", " ")
+    t = re.sub(r"([.!?]){2,}", r"\1", t)
+    t = re.sub(r"\s+([.,!?:;])", r"\1", t)
+    t = re.sub(r"\s+", " ", t).strip(" -'\"")
+    return t.strip()
+
+
+def son_cumleye_kirp(metin: str) -> str:
+    metin = metin.strip()
+    if not metin or metin[-1] in ".!?":
+        return metin
+    idx = max(metin.rfind("."), metin.rfind("!"), metin.rfind("?"))
+    if idx >= 20:
+        return metin[: idx + 1]
+    return metin + "."
 
 
 def wav_standartlastir(ham_veri: bytes) -> bytes:
@@ -56,311 +150,508 @@ def wav_standartlastir(ham_veri: bytes) -> bytes:
     with wave.open(tampon, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
-        wf.setframerate(16000)
-        wf.writeframes(ham_veri)
+        wf.setframerate(SES_ORNEK_HIZI)
+        wf.writeframes(ham_veri[: len(ham_veri) // 2 * 2])
     return tampon.getvalue()
 
 
-def metin_temizle(metin: str) -> str:
-    temiz = re.sub(r"\b0\d{3}\b", "", metin)
-    temiz = re.sub(r"[^\w\s.,!?çğıöşüÇĞİÖŞÜ'\"-]", "", temiz)
-    return re.sub(r"\s+", " ", temiz).strip()
+def limit_guncelle(request: Request):
+    global esp_pcm_limit
+    try:
+        deger = int(request.headers.get("x-max-pcm", "0"))
+        if 32000 <= deger <= 4000000:
+            esp_pcm_limit = deger // 2 * 2
+    except Exception:
+        pass
 
 
-def kullanilabilir_modelleri_al() -> list[str]:
+# ==================== GEMINI MODEL YONETIMI ====================
+def model_anahtari(ad: str):
+    low = ad.lower()
+    if "lite" in low:
+        kademe = 0
+    elif "flash" in low:
+        kademe = 1
+    else:
+        kademe = 2
+    alias = 0 if "latest" in low else 1
+    onizleme = 1 if any(k in low for k in ("preview", "exp", "thinking")) else 0
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+    surum = float(m.group(1)) if m else 0.0
+    return (kademe, alias, onizleme, -surum, ad)
+
+
+def modelleri_listele() -> list:
     global aktif_modeller_cache, cache_zamani
     simdi = time.monotonic()
     if aktif_modeller_cache and (simdi - cache_zamani < 1800):
         return aktif_modeller_cache
 
     bulunan = []
-    try:
-        for m in client.models.list():
-            ad = (getattr(m, "name", "") or "").replace("models/", "")
-            if not ad:
-                continue
-            if any(k in ad.lower() for k in ["embedding", "imagen", "veo", "aqa", "tts"]):
-                continue
-            if "gemini" in ad.lower():
+    if client is not None:
+        try:
+            for m in client.models.list():
+                ad = (getattr(m, "name", "") or "").replace("models/", "")
+                low = ad.lower()
+                if not low.startswith("gemini"):
+                    continue
+                if any(k in low for k in YASAKLI_MODEL_KELIMELERI):
+                    continue
+                eylemler = getattr(m, "supported_actions", None)
+                if eylemler and "generateContent" not in eylemler:
+                    continue
                 bulunan.append(ad)
-    except Exception as e:
-        log_ekle("HATA", f"Model listesi alinamadi: {str(e)[:100]}")
+        except Exception as e:
+            log_ekle("HATA", f"Model listesi alinamadi: {str(e)[:120]}")
 
-    # Oncelik sirasi: flash-lite / flash varyantlari once
-    oncelik = [
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash-lite",
-        "gemini-3.5-flash",
-        "gemini-2.5-flash",
-        "gemini-1.5-flash",
-    ]
-    sirali = []
-    for p in oncelik:
-        for b in bulunan:
-            if p in b and b not in sirali:
-                sirali.append(b)
-    for b in bulunan:
-        if b not in sirali:
-            sirali.append(b)
-
+    sirali = sorted(set(bulunan), key=model_anahtari)
     if not sirali:
-        sirali = ["gemini-3.5-flash", "gemini-2.5-flash-lite"]
+        sirali = list(YEDEK_MODELLER)
 
-    aktif_modeller_cache = sirali[:6]
+    aktif_modeller_cache = sirali[:8]
     cache_zamani = simdi
-    log_ekle("PANEL", f"Aktif modeller: {', '.join(aktif_modeller_cache[:3])}")
+    log_ekle("PANEL", "Aktif modeller: " + ", ".join(aktif_modeller_cache[:3]))
     return aktif_modeller_cache
 
 
-def model_cagir_guvenli(contents, config: types.GenerateContentConfig) -> tuple[str, str]:
-    modeller = kullanilabilir_modelleri_al()
-    for model_adi in modeller:
+def model_cagir(contents, sistem=None, arama=False, max_token=700,
+                sicaklik=0.5, stt=False) -> tuple:
+    """(model_adi, temiz_metin) dondurur. Basarisizsa ('', '')."""
+    global son_hata_turu
+    son_hata_turu = ""
+    if client is None:
+        son_hata_turu = "anahtar"
+        log_ekle("HATA", "GEMINI_API_KEY tanimli degil")
+        return "", ""
+
+    modeller = modelleri_listele()
+    simdi = time.monotonic()
+    sira = [m for m in modeller if model_bekleme.get(m, 0) <= simdi] or list(modeller)
+
+    for model_adi in sira:
+        low = model_adi.lower()
+        dusunme_kapali = ("2.5" in low and "flash" in low)
         for deneme in range(2):
             try:
+                cfg = {
+                    "temperature": sicaklik,
+                    "max_output_tokens": max_token if dusunme_kapali else max_token + 1500,
+                }
+                if sistem:
+                    cfg["system_instruction"] = sistem
+                if arama:
+                    cfg["tools"] = [types.Tool(google_search=types.GoogleSearch())]
+                if dusunme_kapali:
+                    cfg["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
                 yanit = client.models.generate_content(
                     model=model_adi,
                     contents=contents,
-                    config=config,
+                    config=types.GenerateContentConfig(**cfg),
                 )
-                metin = metin_temizle(yanit.text or "")
+                try:
+                    ham = yanit.text or ""
+                except Exception:
+                    ham = ""
+                metin = metin_temizle(ham, stt=stt)
                 if metin:
+                    if not stt:
+                        metin = son_cumleye_kirp(metin)
                     return model_adi, metin
+                log_ekle("HATA", f"Bos yanit ({model_adi}), siradaki modele geciliyor")
                 break
             except Exception as e:
-                hata_str = str(e)
-                if "429" in hata_str or "RESOURCE_EXHAUSTED" in hata_str:
+                hata = str(e)
+                if "429" in hata or "RESOURCE_EXHAUSTED" in hata:
+                    son_hata_turu = "kota"
                     if deneme == 0:
                         time.sleep(1.5)
                         continue
+                    model_bekleme[model_adi] = time.monotonic() + 90
                     log_ekle("HATA", f"Kota ({model_adi}): limit doldu, diger modele geciliyor")
                     break
-                if "404" in hata_str or "NOT_FOUND" in hata_str:
+                if "404" in hata or "NOT_FOUND" in hata:
                     log_ekle("HATA", f"Model kapali ({model_adi}), listeden cikariliyor")
                     if model_adi in aktif_modeller_cache:
                         aktif_modeller_cache.remove(model_adi)
                     break
-                log_ekle("HATA", f"API ({model_adi}): {hata_str[:120]}")
+                if "API key" in hata or "API_KEY" in hata or "PERMISSION_DENIED" in hata or "403" in hata:
+                    son_hata_turu = "anahtar"
+                    log_ekle("HATA", f"API anahtari sorunu: {hata[:120]}")
+                    return "", ""
+                if any(k in hata for k in ("500", "503", "UNAVAILABLE", "overloaded", "INTERNAL")):
+                    son_hata_turu = son_hata_turu or "genel"
+                    if deneme == 0:
+                        time.sleep(1.0)
+                        continue
+                    log_ekle("HATA", f"Model mesgul ({model_adi}), siradaki deneniyor")
+                    break
+                son_hata_turu = son_hata_turu or "genel"
+                log_ekle("HATA", f"API ({model_adi}): {hata[:120]}")
                 break
     return "", ""
 
 
-async def metni_pcm_yap(metin: str) -> bytes:
-    temiz_metin = metin_temizle(metin)
-    if not temiz_metin:
-        return b""
+# ==================== HAVA DURUMU (Open-Meteo) ====================
+HAVA_REGEX = re.compile(
+    r"\b(hava|sıcaklık|sicaklik|derece|yağmur|yagmur|yağış|yagis|rüzgar|ruzgar|"
+    r"şemsiye|semsiye|nem|mont)",
+)
+SEHIR_YOK_SOZLER = {
+    "hava", "bugün", "bugun", "yarın", "yarin", "şu", "bu", "bana", "sentio", "acaba",
+    "kaç", "kac", "dışarıda", "disarida", "şimdi", "simdi", "nasıl", "nasil", "bugünkü",
+    "yarınki", "peki", "merhaba", "selam", "ben", "sen", "evet", "hayır",
+}
 
-    communicate = edge_tts.Communicate(temiz_metin, "tr-TR-AhmetNeural", rate="+3%")
-    mp3_tampon = io.BytesIO()
-    async for parca in communicate.stream():
-        if parca["type"] == "audio":
-            mp3_tampon.write(parca["data"])
 
-    mp3_bayt = mp3_tampon.getvalue()
-    if not mp3_bayt:
-        return b""
+def http_json(url: str, timeout: int = 6):
+    istek = urllib.request.Request(url, headers={"User-Agent": "SentioAI/1.0"})
+    with urllib.request.urlopen(istek, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
 
+
+def hava_sorusu_mu(soru: str) -> bool:
+    kucuk = soru.replace("İ", "i").replace("I", "ı").lower()
+    return bool(HAVA_REGEX.search(kucuk))
+
+
+def sehir_bul(soru: str) -> tuple:
+    adaylar = []
+    for k in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]+", soru):
+        if len(k) < 3 or not k[0].isupper():
+            continue
+        if k.lower() in SEHIR_YOK_SOZLER:
+            continue
+        sade = re.sub(r"(?:daki|deki|taki|teki|nın|nin|nun|nün|dan|den|tan|ten|da|de|ta|te)$", "", k)
+        for a in (k, sade):
+            if len(a) >= 3 and a not in adaylar:
+                adaylar.append(a)
+
+    for aday in adaylar[:4]:
+        try:
+            url = ("https://geocoding-api.open-meteo.com/v1/search?count=3&language=tr&format=json&name="
+                   + urllib.parse.quote(aday))
+            veri = http_json(url, 5)
+            for s in (veri.get("results") or []):
+                ad_a = ascii_ekran(aday).lower()[:4]
+                ad_s = ascii_ekran(s.get("name", "")).lower()[:4]
+                if ad_a == ad_s:
+                    return s["name"], float(s["latitude"]), float(s["longitude"])
+        except Exception:
+            continue
+    return VARSAYILAN_SEHIR
+
+
+def hava_ozeti(soru: str) -> str:
+    try:
+        isim, lat, lon = sehir_bul(soru)
+        url = (
+            "https://api.open-meteo.com/v1/forecast"
+            f"?latitude={lat}&longitude={lon}"
+            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
+            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+            "&timezone=auto&forecast_days=3&wind_speed_unit=kmh"
+        )
+        v = http_json(url, 7)
+        c = v["current"]
+        d = v["daily"]
+
+        def durum_yazi(kod):
+            return HAVA_KODLARI.get(int(kod), "değişken")
+
+        def gun(i, etiket):
+            p = d.get("precipitation_probability_max", [None] * 3)[i]
+            yagis = f", yağış ihtimali yüzde {int(p)}" if p is not None else ""
+            return (f"{etiket}: {durum_yazi(d['weather_code'][i])}, en yüksek "
+                    f"{round(d['temperature_2m_max'][i])} derece, en düşük "
+                    f"{round(d['temperature_2m_min'][i])} derece{yagis}.")
+
+        ozet = (
+            f"{isim} için canlı hava verisi (Open-Meteo, saat {tr_saat()}): "
+            f"şu an {round(c['temperature_2m'])} derece, hissedilen {round(c['apparent_temperature'])} derece, "
+            f"{durum_yazi(c['weather_code'])}, nem yüzde {round(c['relative_humidity_2m'])}, "
+            f"rüzgar saatte {round(c['wind_speed_10m'])} kilometre. "
+            + gun(0, "Bugün") + " " + gun(1, "Yarın") + " " + gun(2, "Öbür gün")
+        )
+        log_ekle("PANEL", f"Hava verisi alindi: {ascii_ekran(isim)}")
+        return ozet
+    except Exception as e:
+        log_ekle("HATA", f"Hava verisi alinamadi: {str(e)[:100]}")
+        return ""
+
+
+# ==================== SES URETIMI (TTS -> 16 kHz mono PCM) ====================
+def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
+    # 1) miniaudio (saf wheel, ffmpeg gerektirmez)
+    try:
+        import miniaudio
+        dec = miniaudio.decode(
+            mp3_bayt,
+            output_format=miniaudio.SampleFormat.SIGNED16,
+            nchannels=1,
+            sample_rate=SES_ORNEK_HIZI,
+        )
+        pcm = dec.samples.tobytes()
+        if pcm:
+            return pcm
+    except Exception as e:
+        log_ekle("HATA", f"miniaudio cozemedi: {str(e)[:80]}")
+
+    # 2) PyAV
     try:
         import av
-
         giris = av.open(io.BytesIO(mp3_bayt), format="mp3")
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
-        pcm_parcalar = []
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=SES_ORNEK_HIZI)
+        parcalar = []
         for kare in giris.decode(audio=0):
-            for yeni_kare in resampler.resample(kare):
-                pcm_parcalar.append(yeni_kare.to_ndarray().tobytes())
-        for yeni_kare in resampler.resample(None):
-            pcm_parcalar.append(yeni_kare.to_ndarray().tobytes())
-        return b"".join(pcm_parcalar)
-    except Exception:
-        pass
+            for yeni in resampler.resample(kare):
+                parcalar.append(yeni.to_ndarray().tobytes())
+        for yeni in resampler.resample(None):
+            parcalar.append(yeni.to_ndarray().tobytes())
+        pcm = b"".join(parcalar)
+        if pcm:
+            return pcm
+    except Exception as e:
+        log_ekle("HATA", f"av cozemedi: {str(e)[:80]}")
 
-    proc = subprocess.run(
-        [
-            "ffmpeg",
-            "-loglevel",
-            "quiet",
-            "-i",
-            "pipe:0",
-            "-f",
-            "s16le",
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "pipe:1",
-        ],
-        input=mp3_bayt,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    return proc.stdout
-
-
-def sesi_metne_cevir(wav_veri: bytes) -> str:
-    _, metin = model_cagir_guvenli(
-        contents=[
-            types.Part.from_bytes(data=wav_veri, mime_type="audio/wav"),
-            "Bu ses kaydinda kullanicinin soyledigi Turkce cumleyi hic yorum eklemeden, sadece duz metin olarak yaz.",
-        ],
-        config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=300),
-    )
-    return metin
-
-
-def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
-    soru_metni = sesi_metne_cevir(wav_veri)
-    if not soru_metni:
-        return "hata", "Sesini tam anlayamadim, tusa basili tutarak tekrar soyler misin?"
-
-    log_ekle("SORU", soru_metni)
-
-    simdi = tr_simdi().strftime("%d.%m.%Y %H:%M")
-    gecmis_metin = ""
-    if sohbet_gecmisi:
-        gecmis_metin = " Onceki konusma ozeti: " + " | ".join(sohbet_gecmisi[-4:])
-
-    sistem_komutu = (
-        f"Sen Sentio adinda samimi, zeki ve dogal konusan bir akilli kapi zili ve ev asistanisin. "
-        f"Su anki gercek tarih ve saat: {simdi} (Turkiye saati). "
-        f"Hava durumu, sicaklik, haber veya guncel bilgi sorulursa mutlaka Google Search aracini kullan ve gercek veriyi soyle. "
-        f"Kullanicinin sorusuna 1 veya 2 tam, akici Turkce cumleyle cevap ver. "
-        f"Cumleyi asla yarim birakma; yildiz, markdown veya emoji kullanma." + gecmis_metin
-    )
-
-    # Once Google Search ile dene; desteklemeyen model olursa aramasiz dene
-    model_adi, cevap = model_cagir_guvenli(
-        contents=soru_metni,
-        config=types.GenerateContentConfig(
-            system_instruction=sistem_komutu,
-            max_output_tokens=900,
-            temperature=0.6,
-            tools=[{"google_search": {}}],
-        ),
-    )
-    if not cevap:
-        model_adi, cevap = model_cagir_guvenli(
-            contents=soru_metni,
-            config=types.GenerateContentConfig(
-                system_instruction=sistem_komutu,
-                max_output_tokens=900,
-                temperature=0.6,
-            ),
+    # 3) ffmpeg
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-loglevel", "quiet", "-i", "pipe:0", "-f", "s16le",
+             "-acodec", "pcm_s16le", "-ar", str(SES_ORNEK_HIZI), "-ac", "1", "pipe:1"],
+            input=mp3_bayt, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
         )
+        return proc.stdout
+    except Exception as e:
+        log_ekle("HATA", f"ffmpeg cozemedi: {str(e)[:80]}")
+    return b""
+
+
+def pcm_isle(pcm: bytes) -> bytes:
+    """DC temizle, RMS normalize et, yumusak limiter, fade, sonuna sessizlik ekle."""
+    if len(pcm) < 1600:
+        return b""
+    x = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+    x = x - float(np.mean(x))
+    rms = float(np.sqrt(np.mean(x * x))) + 1e-6
+    x = x * min(8.0, HEDEF_RMS / rms)
+    x = LIMITER_SEVIYE * np.tanh(x / LIMITER_SEVIYE)          # kirpmadan yumusak sinir
+
+    giris = min(80, x.size // 4)
+    cikis = min(320, x.size // 4)
+    if giris > 0:
+        x[:giris] *= np.linspace(0.0, 1.0, giris, dtype=np.float32)
+    if cikis > 0:
+        x[-cikis:] *= np.linspace(1.0, 0.0, cikis, dtype=np.float32)
+
+    x = np.concatenate([x, np.zeros(int(SES_ORNEK_HIZI * 0.15), dtype=np.float32)])
+    return np.clip(x, -32767, 32767).astype(np.int16).tobytes()
+
+
+def pcm_fade_out_kirp(pcm: bytes, limit: int) -> bytes:
+    limit = max(2, limit // 2 * 2)
+    x = np.frombuffer(pcm[:limit], dtype=np.int16).astype(np.float32)
+    n = min(1600, x.size)
+    if n > 0:
+        x[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
+    return x.astype(np.int16).tobytes()
+
+
+async def edge_mp3(metin: str) -> bytes:
+    iletisim = edge_tts.Communicate(metin, "tr-TR-AhmetNeural", rate="+3%")
+    tampon = io.BytesIO()
+    async for parca in iletisim.stream():
+        if parca["type"] == "audio":
+            tampon.write(parca["data"])
+    return tampon.getvalue()
+
+
+def gtts_mp3(metin: str) -> bytes:
+    from gtts import gTTS
+    tampon = io.BytesIO()
+    gTTS(text=metin, lang="tr").write_to_fp(tampon)
+    return tampon.getvalue()
+
+
+async def metni_pcm_yap(metin: str) -> bytes:
+    temiz = metin_temizle(metin)
+    if not temiz:
+        return b""
+
+    mp3 = b""
+    for deneme in range(2):
+        try:
+            mp3 = await asyncio.wait_for(edge_mp3(temiz), timeout=30)
+            if mp3:
+                break
+        except Exception as e:
+            log_ekle("HATA", f"edge-tts ({deneme + 1}): {str(e)[:80]}")
+            await asyncio.sleep(0.5)
+
+    if not mp3:
+        try:
+            mp3 = await asyncio.wait_for(asyncio.to_thread(gtts_mp3, temiz), timeout=30)
+            log_ekle("PANEL", "gTTS yedek ses motoru kullanildi")
+        except Exception as e:
+            log_ekle("HATA", f"gTTS: {str(e)[:80]}")
+            return b""
+
+    ham_pcm = await asyncio.to_thread(mp3_den_pcm, mp3)
+    return await asyncio.to_thread(pcm_isle, ham_pcm)
+
+
+async def sesi_uret(metin: str, limit: int) -> tuple:
+    """ESP tamponuna sigan PCM uretir. Sigmazsa son cumleleri atip yeniden seslendirir."""
+    kullanilan = metin_temizle(metin)
+    pcm = b""
+    for _ in range(4):
+        pcm = await metni_pcm_yap(kullanilan)
+        if not pcm or len(pcm) <= limit:
+            return pcm, kullanilan
+        cumleler = re.split(r"(?<=[.!?])\s+", kullanilan)
+        if len(cumleler) <= 1:
+            break
+        kullanilan = " ".join(cumleler[:-1])
+        log_ekle("PANEL", "Cevap ESP tamponuna sigmadi, kisaltiliyor")
+    if pcm and len(pcm) > limit:
+        pcm = pcm_fade_out_kirp(pcm, limit)
+    return pcm, kullanilan
+
+
+# ==================== SES -> METIN -> CEVAP ====================
+STT_PROMPT = (
+    "Bu ses kaydındaki konuşmayı Türkçe olarak aynen yazıya dök. "
+    "Sadece söylenen cümleyi düz metin olarak yaz. Zaman damgası, süre, etiket, tırnak veya açıklama ekleme. "
+    "Kayıtta anlaşılır bir konuşma yoksa sadece BOS yaz."
+)
+
+
+def yedek_mesaj() -> str:
+    if son_hata_turu == "kota":
+        return "Yapay zeka kotası şu an dolu, bir dakika sonra tekrar dener misin?"
+    if son_hata_turu == "anahtar":
+        return "Yapay zeka anahtarı geçersiz ya da tanımlı değil, sunucu ayarlarını kontrol etmelisin."
+    return "Şu an yapay zekaya ulaşamıyorum, biraz sonra tekrar dener misin?"
+
+
+def gemini_ses_yanit(wav_veri: bytes) -> tuple:
+    _, soru = model_cagir(
+        [types.Part.from_bytes(data=wav_veri, mime_type="audio/wav"), STT_PROMPT],
+        max_token=250, sicaklik=0.0, stt=True,
+    )
+    soru = soru.strip()
+    if not soru:
+        if son_hata_turu:
+            return "yedek", yedek_mesaj()
+        return "stt", "Seni duyamadım, tuşa basılı tutup biraz daha yüksek sesle konuşur musun?"
+    if soru.upper().strip(" .!") in ("BOS", "BOŞ"):
+        return "stt", "Seni duyamadım, tuşa basılı tutup biraz daha yüksek sesle konuşur musun?"
+
+    log_ekle("SORU", soru)
+
+    hava = ""
+    hava_mi = hava_sorusu_mu(soru)
+    if hava_mi:
+        hava = hava_ozeti(soru)
+
+    gecmis = ""
+    if sohbet_gecmisi:
+        gecmis = " Önceki konuşma özeti: " + " | ".join(sohbet_gecmisi[-4:])
+
+    sistem = (
+        "Sen Sentio adında samimi, zeki ve doğal konuşan bir akıllı kapı zili ve ev asistanısın. "
+        f"Şu anki gerçek tarih ve saat: {tarih_saat_yazisi()} (Türkiye saati, bu bilgi kesindir). "
+        "Tarih, gün veya saat sorulursa yalnızca bu bilgiyi kullan. "
+        "Cevabı en fazla 2 veya 3 kısa, tam ve akıcı Türkçe cümleyle ver; cümleyi asla yarım bırakma. "
+        "Yıldız, diyez, markdown, emoji, parantez, köşeli parantez ve zaman damgası kullanma. "
+        "Sıcaklık için rakam ve derece kelimesini kullan. Bilmediğin şeyi uydurma."
+    )
+    if hava:
+        sistem += (" Aşağıdaki canlı hava verisi gerçektir. Hava sorusunu yalnızca bu veriye dayanarak "
+                   "cevapla, kendi tahminini ekleme. VERI: " + hava)
+    elif hava_mi:
+        sistem += " Hava verisi alınamadı; Google Search ile bul, bulamazsan bulamadığını açıkça söyle."
+    sistem += gecmis
+
+    arama = not hava
+    model_adi, cevap = model_cagir(soru, sistem=sistem, arama=arama, max_token=500, sicaklik=0.5)
+    if not cevap and arama:
+        model_adi, cevap = model_cagir(soru, sistem=sistem, arama=False, max_token=500, sicaklik=0.5)
 
     if cevap:
-        sohbet_gecmisi.append(f"Kullanici: {soru_metni} -> Sentio: {cevap}")
-        if len(sohbet_gecmisi) > 6:
+        sohbet_gecmisi.append(f"Kullanıcı: {soru[:160]} -> Sentio: {cevap[:200]}")
+        while len(sohbet_gecmisi) > 6:
             sohbet_gecmisi.pop(0)
         return model_adi, cevap
 
-    return "yedek", "API kotasi su an dolu, birkac saniye sonra tekrar dener misin?"
+    return "yedek", yedek_mesaj()
 
 
-@app.get("/", response_class=HTMLResponse)
-@app.get("/panel", response_class=HTMLResponse)
-async def ana_sayfa():
-    return """<!DOCTYPE html>
+# ==================== UYGULAMA ====================
+@asynccontextmanager
+async def omur(_app):
+    asyncio.create_task(asyncio.to_thread(modelleri_listele))
+    yield
+
+
+app = FastAPI(title="Sentio AI - Akilli Kapi Zili", lifespan=omur)
+
+
+PANEL_HTML = """<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sentio AI | Akilli Ev ve Kapi Kontrolu</title>
+<title>Sentio AI | Akıllı Ev ve Kapı Kontrolü</title>
 <style>
-  :root {
-    --bg: #070b14;
-    --card: #0f172a;
-    --card-border: #1e293b;
-    --accent: #38bdf8;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-  }
+  :root { --bg:#070b14; --card:#0f172a; --card-border:#1e293b; --accent:#38bdf8; --text:#f1f5f9; --muted:#94a3b8; }
   * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    padding: 18px 14px 40px;
+  body { margin:0; padding:18px 14px 40px;
     background: radial-gradient(circle at top, #0f1d36 0%, var(--bg) 55%);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  }
-  .wrap { max-width: 600px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
-  .header {
-    background: rgba(15, 23, 42, 0.88);
-    border: 1px solid var(--card-border);
-    border-radius: 18px;
-    padding: 16px 18px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .avatar {
-    width: 44px; height: 44px; border-radius: 13px;
-    background: linear-gradient(135deg, #0284c7, #22d3ee);
-    display: flex; align-items: center; justify-content: center;
-    font-weight: 800; font-size: 18px; color: #04101d;
-  }
-  .brand h1 { margin: 0; font-size: 18px; }
-  .brand span { font-size: 12px; color: var(--muted); }
-  .status-box { text-align: right; }
-  .badge {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
-    background: rgba(16, 185, 129, 0.14); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3);
-  }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: #10b981; }
-  .clock { margin-top: 5px; font-size: 12px; color: var(--muted); }
-  .card {
-    background: rgba(15, 23, 42, 0.85);
-    border: 1px solid var(--card-border);
-    border-radius: 18px;
-    padding: 16px;
-  }
-  .card-title {
-    font-size: 12px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.8px; color: var(--muted); margin: 0 0 12px;
-  }
-  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-  .btn {
-    border: none; border-radius: 13px; padding: 13px 10px;
-    font-weight: 700; font-size: 13px; cursor: pointer;
-    display: flex; flex-direction: column; align-items: center; gap: 5px;
-  }
-  .btn-zil { background: linear-gradient(135deg, #f59e0b, #d97706); color: #090d16; }
-  .btn-misafir { background: linear-gradient(135deg, #38bdf8, #0284c7); color: #04101d; }
-  .btn-acil { background: linear-gradient(135deg, #ef4444, #b91c1c); color: #fff; }
-  .moods { display: flex; gap: 8px; margin-bottom: 10px; }
-  .mood-btn {
-    flex: 1; padding: 9px; border-radius: 11px; border: 1px solid #334155;
-    background: #1e293b; color: var(--muted); font-weight: 600; font-size: 12px; cursor: pointer;
-  }
-  .mood-btn.active {
-    background: rgba(56, 189, 248, 0.16); border-color: var(--accent); color: var(--accent);
-  }
-  .input-row { display: flex; gap: 8px; }
-  input {
-    flex: 1; background: #090f1d; border: 1px solid #334155; color: #fff;
-    border-radius: 12px; padding: 12px 14px; font-size: 14px; outline: none;
-  }
-  .btn-send {
-    background: linear-gradient(135deg, #10b981, #059669); color: #04150e;
-    border: none; border-radius: 12px; padding: 0 18px; font-weight: 700; font-size: 13px; cursor: pointer;
-  }
-  .log-box {
-    background: #050810; border: 1px solid #1e293b; border-radius: 12px;
-    padding: 12px; height: 280px; overflow-y: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
-  }
-  .log-item { padding: 7px 0; border-bottom: 1px solid #0f172a; line-height: 1.45; }
-  .log-time { color: #64748b; }
-  .tag { padding: 2px 6px; border-radius: 5px; font-size: 10px; font-weight: 700; margin: 0 5px; }
-  .tag-SORU { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
-  .tag-SESLI { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
-  .tag-PANEL { background: rgba(16, 185, 129, 0.16); color: #34d399; }
-  .tag-ZIL { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
-  .tag-ACIL { background: rgba(239, 68, 68, 0.22); color: #f87171; }
-  .tag-HATA { background: rgba(239, 68, 68, 0.22); color: #f87171; }
+    color: var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; min-height:100vh; }
+  .wrap { max-width:600px; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
+  .header { background:rgba(15,23,42,.88); border:1px solid var(--card-border); border-radius:18px;
+    padding:16px 18px; display:flex; align-items:center; justify-content:space-between; }
+  .brand { display:flex; align-items:center; gap:12px; }
+  .avatar { width:44px; height:44px; border-radius:13px; background:linear-gradient(135deg,#0284c7,#22d3ee);
+    display:flex; align-items:center; justify-content:center; font-weight:800; font-size:18px; color:#04101d; }
+  .brand h1 { margin:0; font-size:18px; }
+  .brand span { font-size:12px; color:var(--muted); }
+  .status-box { text-align:right; }
+  .badge { display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:999px;
+    font-size:11px; font-weight:700; background:rgba(16,185,129,.14); color:#34d399; border:1px solid rgba(16,185,129,.3); }
+  .badge.off { background:rgba(239,68,68,.14); color:#f87171; border-color:rgba(239,68,68,.3); }
+  .dot { width:7px; height:7px; border-radius:50%; background:currentColor; }
+  .clock { margin-top:5px; font-size:12px; color:var(--muted); }
+  .card { background:rgba(15,23,42,.85); border:1px solid var(--card-border); border-radius:18px; padding:16px; }
+  .card-title { font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.8px; color:var(--muted); margin:0 0 12px; }
+  .grid-3 { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+  .btn { border:none; border-radius:13px; padding:13px 10px; font-weight:700; font-size:13px; cursor:pointer;
+    display:flex; flex-direction:column; align-items:center; gap:5px; }
+  .btn:active { transform:scale(.97); }
+  .btn-zil { background:linear-gradient(135deg,#f59e0b,#d97706); color:#090d16; }
+  .btn-misafir { background:linear-gradient(135deg,#38bdf8,#0284c7); color:#04101d; }
+  .btn-acil { background:linear-gradient(135deg,#ef4444,#b91c1c); color:#fff; }
+  .moods { display:flex; gap:8px; margin-bottom:10px; }
+  .mood-btn { flex:1; padding:9px; border-radius:11px; border:1px solid #334155; background:#1e293b;
+    color:var(--muted); font-weight:600; font-size:12px; cursor:pointer; }
+  .mood-btn.active { background:rgba(56,189,248,.16); border-color:var(--accent); color:var(--accent); }
+  .input-row { display:flex; gap:8px; }
+  input { flex:1; min-width:0; background:#090f1d; border:1px solid #334155; color:#fff; border-radius:12px;
+    padding:12px 14px; font-size:14px; outline:none; }
+  input:focus { border-color:var(--accent); }
+  .btn-send { background:linear-gradient(135deg,#10b981,#059669); color:#04150e; border:none; border-radius:12px;
+    padding:0 18px; font-weight:700; font-size:13px; cursor:pointer; }
+  .log-box { background:#050810; border:1px solid #1e293b; border-radius:12px; padding:12px; height:280px;
+    overflow-y:auto; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
+  .log-item { padding:7px 0; border-bottom:1px solid #0f172a; line-height:1.45; word-break:break-word; }
+  .log-time { color:#64748b; }
+  .tag { padding:2px 6px; border-radius:5px; font-size:10px; font-weight:700; margin:0 5px; background:#1e293b; color:#cbd5e1; }
+  .tag-SORU { background:rgba(168,85,247,.18); color:#c084fc; }
+  .tag-SESLI { background:rgba(56,189,248,.16); color:#38bdf8; }
+  .tag-PANEL { background:rgba(16,185,129,.16); color:#34d399; }
+  .tag-ZIL { background:rgba(245,158,11,.2); color:#fbbf24; }
+  .tag-ACIL, .tag-HATA { background:rgba(239,68,68,.22); color:#f87171; }
 </style>
 </head>
 <body>
@@ -368,19 +659,16 @@ async def ana_sayfa():
   <div class="header">
     <div class="brand">
       <div class="avatar">S</div>
-      <div>
-        <h1>SENTIO AI</h1>
-        <span>Akıllı Kapı Zili & Ev Asistanı</span>
-      </div>
+      <div><h1>SENTIO AI</h1><span>Akıllı Kapı Zili &amp; Ev Asistanı</span></div>
     </div>
     <div class="status-box">
-      <div class="badge"><span class="dot"></span><span id="durumYazi">HAZIR</span></div>
+      <div class="badge" id="rozet"><span class="dot"></span><span id="durumYazi">HAZIR</span></div>
       <div class="clock" id="saatYazi">--:--</div>
     </div>
   </div>
 
   <div class="card">
-    <div class="card-title">Kapı & Güvenlik Kontrolleri</div>
+    <div class="card-title">Kapı &amp; Güvenlik Kontrolleri</div>
     <div class="grid-3">
       <button class="btn btn-zil" onclick="komut('/zil', {})"><span>🔔</span><span>Kapı Zili</span></button>
       <button class="btn btn-misafir" onclick="hizliAnons('Hoş geldiniz! Sentio ev koruyucusu sizi selamlıyor.', 'MUTLU')"><span>👋</span><span>Misafir Karşıla</span></button>
@@ -389,26 +677,31 @@ async def ana_sayfa():
   </div>
 
   <div class="card">
-    <div class="card-title">Sentio Sesli Anons & Robot İfadesi</div>
+    <div class="card-title">Sentio Sesli Anons &amp; Robot İfadesi</div>
     <div class="moods">
       <button class="mood-btn active" id="m-NORMAL" onclick="ifadeSec('NORMAL')">😐 Normal</button>
       <button class="mood-btn" id="m-MUTLU" onclick="ifadeSec('MUTLU')">😄 Mutlu</button>
       <button class="mood-btn" id="m-UYKU" onclick="ifadeSec('UYKU')">😴 Uyku</button>
     </div>
     <div class="input-row">
-      <input id="mesaj" placeholder="Sentio'nun sesli söyleyeceği mesajı yaz..." onkeydown="if(event.key==='Enter') mesajGonder()" />
+      <input id="mesaj" placeholder="Sentio'nun sesli söyleyeceği mesajı yaz..." maxlength="400"
+             onkeydown="if(event.key==='Enter') mesajGonder()" />
       <button class="btn-send" onclick="mesajGonder()">Konuştur</button>
     </div>
   </div>
 
   <div class="card">
-    <div class="card-title">Canlı Sistem & AI Akışı</div>
+    <div class="card-title">Canlı Sistem &amp; AI Akışı</div>
     <div class="log-box" id="logKutu">Bağlanıyor...</div>
   </div>
 </div>
 
 <script>
 let seciliIfade = 'NORMAL';
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 
 function ifadeSec(yeni) {
   seciliIfade = yeni;
@@ -417,11 +710,9 @@ function ifadeSec(yeni) {
 }
 
 async function komut(url, veri) {
-  await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(veri)
-  });
+  try {
+    await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(veri) });
+  } catch (e) {}
   verileriYenile();
 }
 
@@ -439,18 +730,22 @@ function mesajGonder() {
 }
 
 async function verileriYenile() {
+  const rozet = document.getElementById('rozet');
   try {
     const [rDurum, rLog] = await Promise.all([fetch('/durum'), fetch('/loglar')]);
     const d = await rDurum.json();
     const l = await rLog.json();
-
+    rozet.classList.remove('off');
     document.getElementById('saatYazi').textContent = d.saat;
     document.getElementById('durumYazi').textContent = d.tur === 'HAZIR' ? d.ifade : d.tur;
-
     document.getElementById('logKutu').innerHTML = l.loglar.map(x =>
-      `<div class="log-item"><span class="log-time">[${x.saat}]</span><span class="tag tag-${x.tur}">${x.tur}</span><span>${x.mesaj}</span></div>`
-    ).join('');
-  } catch (e) {}
+      '<div class="log-item"><span class="log-time">[' + esc(x.saat) + ']</span>' +
+      '<span class="tag tag-' + esc(x.tur) + '">' + esc(x.tur) + '</span><span>' + esc(x.mesaj) + '</span></div>'
+    ).join('') || 'Henüz kayıt yok.';
+  } catch (e) {
+    rozet.classList.add('off');
+    document.getElementById('durumYazi').textContent = 'BAĞLANTI YOK';
+  }
 }
 
 setInterval(verileriYenile, 2000);
@@ -460,8 +755,20 @@ verileriYenile();
 </html>"""
 
 
+@app.get("/", response_class=HTMLResponse)
+@app.get("/panel", response_class=HTMLResponse)
+async def ana_sayfa():
+    return PANEL_HTML
+
+
+@app.get("/health")
+async def saglik():
+    return {"ok": True, "saat": tr_saat()}
+
+
 @app.get("/durum")
-async def durum_getir():
+async def durum_getir(request: Request):
+    limit_guncelle(request)
     return {
         "id": durum["id"],
         "saat": tr_saat(),
@@ -478,55 +785,76 @@ async def loglari_getir():
 
 
 @app.get("/ses-pcm")
-async def ses_pcm_getir():
+async def ses_pcm_getir(request: Request):
+    limit_guncelle(request)
+    # /sesli-sor hala calisiyorsa (ESP zaman asimina ugradiysa) bitmesini bekle
+    for _ in range(80):
+        if not pcm_islem_devam:
+            break
+        await asyncio.sleep(0.5)
+    with pcm_kilidi:
+        veri = son_pcm_veri
     durum["ses_var"] = False
     return Response(
-        content=son_pcm_veri,
+        content=veri,
         media_type="application/octet-stream",
-        headers={"Content-Length": str(len(son_pcm_veri)), "Connection": "close"},
+        headers={"Content-Length": str(len(veri)), "Connection": "close"},
     )
 
 
 @app.post("/sesli-sor")
 async def sesli_sor(request: Request):
-    global son_pcm_veri
+    global son_pcm_veri, pcm_islem_devam
+    limit_guncelle(request)
     ham_ses = await request.body()
-    wav_veri = wav_standartlastir(ham_ses)
+    if len(ham_ses) < 1000:
+        log_ekle("HATA", f"Gecersiz ses verisi ({len(ham_ses)} bayt)")
+        return Response(status_code=400)
 
-    model_adi, cevap_metni = await asyncio.to_thread(gemini_ses_yanit, wav_veri)
-    pcm_veri = await metni_pcm_yap(cevap_metni)
-    son_pcm_veri = pcm_veri
+    pcm_islem_devam = True
+    try:
+        wav_veri = wav_standartlastir(ham_ses)
+        model_adi, cevap_metni = await asyncio.to_thread(gemini_ses_yanit, wav_veri)
+        pcm_veri, kullanilan = await sesi_uret(cevap_metni, esp_pcm_limit)
 
-    durum["tur"] = "HAZIR"
-    durum["ifade"] = "NORMAL"
-    durum["metin"] = cevap_metni[:60]
-    durum["ses_var"] = False
+        if not pcm_veri:
+            log_ekle("HATA", "Ses uretilemedi (TTS)")
+            return Response(status_code=503)
 
-    log_ekle("SESLI", f"[{model_adi}] {cevap_metni}")
+        with pcm_kilidi:
+            son_pcm_veri = pcm_veri
 
-    return Response(
-        content=pcm_veri,
-        media_type="application/octet-stream",
-        headers={"Content-Length": str(len(pcm_veri)), "Connection": "close"},
-    )
+        durum["tur"] = "HAZIR"
+        durum["ifade"] = "NORMAL"
+        durum["metin"] = ascii_ekran(kullanilan)[:60] or "BOOT basili tut: Konus"
+        durum["ses_var"] = False
+        log_ekle("SESLI", f"[{model_adi}] {kullanilan}")
+
+        return Response(
+            content=pcm_veri,
+            media_type="application/octet-stream",
+            headers={"Content-Length": str(len(pcm_veri)), "Connection": "close"},
+        )
+    finally:
+        pcm_islem_devam = False
 
 
 @app.post("/zil")
 async def zil_cal():
-    durum["id"] += 1
-    durum["tur"] = "ZIL"
     durum["metin"] = "Kapida misafir var!"
+    durum["tur"] = "ZIL"
     durum["ses_var"] = False
+    durum["id"] += 1
     log_ekle("ZIL", "Kapi zili tetiklendi")
     return JSONResponse({"ok": True})
 
 
 @app.post("/acil")
 async def acil_cal():
-    durum["id"] += 1
-    durum["tur"] = "ACIL"
     durum["metin"] = "ACIL DURUM YARDIM CAGRISI!"
+    durum["tur"] = "ACIL"
     durum["ses_var"] = False
+    durum["id"] += 1
     log_ekle("ACIL", "Acil durum alarmi tetiklendi")
     return JSONResponse({"ok": True})
 
@@ -534,20 +862,36 @@ async def acil_cal():
 @app.post("/mesaj")
 async def panel_mesaj(request: Request):
     global son_pcm_veri
-    veri = await request.json()
-    metin = str(veri.get("metin", "")).strip()
+    try:
+        veri = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "hata": "gecersiz json"}, status_code=400)
+
+    metin = metin_temizle(str(veri.get("metin", "")))[:400]
     ifade = str(veri.get("ifade", "NORMAL")).upper()
+    if ifade not in ("NORMAL", "MUTLU", "UYKU"):
+        ifade = "NORMAL"
     sesli = bool(veri.get("sesli", True))
 
+    ses_var = False
     if metin and sesli:
-        son_pcm_veri = await metni_pcm_yap(metin)
-        durum["ses_var"] = len(son_pcm_veri) > 0
-    else:
-        durum["ses_var"] = False
+        pcm, _ = await sesi_uret(metin, esp_pcm_limit)
+        if pcm:
+            with pcm_kilidi:
+                son_pcm_veri = pcm
+            ses_var = True
+        else:
+            log_ekle("HATA", "Panel mesaji icin ses uretilemedi")
 
-    durum["id"] += 1
     durum["tur"] = "HAZIR"
     durum["ifade"] = ifade
-    durum["metin"] = metin if metin else "BOOT basili tut: Konus"
+    durum["metin"] = ascii_ekran(metin)[:60] if metin else "BOOT basili tut: Konus"
+    durum["ses_var"] = ses_var
+    durum["id"] += 1                      # id en son artar: ESP tum alanlari tutarli gorur
     log_ekle("PANEL", f"[{ifade}] {metin}")
-    return JSONResponse({"ok": True})
+    return JSONResponse({"ok": True, "ses": ses_var})
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
