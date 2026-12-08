@@ -149,9 +149,9 @@ SENTIO_ROL = (
 )
 
 AKTIF_MODELLER = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
 ]
 
 def temiz_ayar():
@@ -169,6 +169,13 @@ def aday_modelleri_getir(client) -> list[str]:
     for m in AKTIF_MODELLER:
         if m not in liste:
             liste.append(m)
+    try:
+        for m in client.models.list():
+            ad = (getattr(m, "name", "") or "").replace("models/", "")
+            if "flash" in ad and "image" not in ad and "audio" not in ad and "2.0" not in ad and ad not in liste:
+                liste.append(ad)
+    except Exception:
+        pass
     return liste
 
 def gemini_metin_yanit(soru: str) -> tuple[str, str]:
