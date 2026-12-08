@@ -2,5 +2,6 @@ fastapi
 uvicorn
 python-multipart
 edge-tts
+gTTS
 av
 google-genai
