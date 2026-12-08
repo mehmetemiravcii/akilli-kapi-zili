@@ -54,6 +54,7 @@ durum_verisi = {
 
 son_pcm_verisi = b""
 olay_gecmisi = []
+SECILI_MODEL = None
 
 def kayit_ekle(tur: str, detay: str):
     olay_gecmisi.insert(0, {"saat": simdiki_saat(), "tur": tur, "detay": detay})
@@ -148,32 +149,30 @@ SENTIO_ROL = (
 )
 
 AKTIF_MODELLER = [
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
 ]
 
 def temiz_ayar():
     if types is None:
         return None
     try:
-        return types.GenerateContentConfig(max_output_tokens=140)
+        return types.GenerateContentConfig(max_output_tokens=120)
     except Exception:
         return None
 
 def aday_modelleri_getir(client) -> list[str]:
-    liste = list(AKTIF_MODELLER)
-    try:
-        for m in client.models.list():
-            ad = (getattr(m, "name", "") or "").replace("models/", "")
-            if "flash" in ad and "image" not in ad and "audio" not in ad and ad not in liste:
-                liste.append(ad)
-    except Exception:
-        pass
+    liste = []
+    if SECILI_MODEL:
+        liste.append(SECILI_MODEL)
+    for m in AKTIF_MODELLER:
+        if m not in liste:
+            liste.append(m)
     return liste
 
 def gemini_metin_yanit(soru: str) -> tuple[str, str]:
+    global SECILI_MODEL
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return "API anahtari ayarlanmamis.", "Render panelinde GEMINI_API_KEY eksik."
@@ -189,6 +188,7 @@ def gemini_metin_yanit(soru: str) -> tuple[str, str]:
                 config=temiz_ayar(),
             )
             if yanit and yanit.text:
+                SECILI_MODEL = model_adi
                 temiz = yanit.text.strip()
                 return temiz, f"[{model_adi}] {temiz}"
         except Exception as e:
@@ -197,6 +197,7 @@ def gemini_metin_yanit(soru: str) -> tuple[str, str]:
     return "Su an baglanti kuramadim, tekrar dener misin?", f"AI hatasi: {son_hata}"
 
 def gemini_ses_yanit(wav_bayt: bytes) -> tuple[str, str]:
+    global SECILI_MODEL
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return "API anahtari eksik.", "Render ayarlarinda GEMINI_API_KEY eksik."
@@ -221,6 +222,7 @@ def gemini_ses_yanit(wav_bayt: bytes) -> tuple[str, str]:
                 config=temiz_ayar(),
             )
             if yanit and yanit.text:
+                SECILI_MODEL = model_adi
                 temiz = yanit.text.strip()
                 return temiz, f"[{model_adi}] {temiz}"
         except Exception as e:
@@ -235,8 +237,7 @@ def ana_sayfa():
         "durum": "aktif",
         "robot": "Sentio",
         "gemini_hazir": api_hazir,
-        "miniaudio_hazir": miniaudio is not None,
-        "gtts_hazir": gTTS is not None,
+        "secili_model": SECILI_MODEL,
         "tts_bilgi": durum_verisi["tts_bilgi"],
     }
 
@@ -312,7 +313,7 @@ def ses_pcm_getir():
     return Response(
         content=son_pcm_verisi,
         media_type="application/octet-stream",
-        headers={"Content-Length": str(len(son_pcm_verisi))},
+        headers={"Content-Length": str(len(son_pcm_verisi)), "Connection": "close"},
     )
 
 @app.post("/sesli-sor")
@@ -336,7 +337,7 @@ async def sesli_sor(request: Request):
     return Response(
         content=pcm,
         media_type="application/octet-stream",
-        headers={"Content-Length": str(len(pcm))},
+        headers={"Content-Length": str(len(pcm)), "Connection": "close"},
     )
 
 @app.post("/anons")
