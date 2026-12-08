@@ -60,7 +60,6 @@ def kayit_ekle(tur: str, detay: str):
     del olay_gecmisi[25:]
 
 def wav_standartlastir(wav_veri: bytes) -> bytes:
-    """ESP32'den gelen WAV verisini 16kHz 16-bit mono standart RIFF WAV olarak onarir."""
     if len(wav_veri) <= 44:
         return b""
     ham_pcm = wav_veri[44:]
@@ -148,10 +147,12 @@ SENTIO_ROL = (
     "Emoji kullanma cunku yanitin hoparlorden sesli okunacak."
 )
 
-AKTIF_MODELLER = (
-    "gemini-2.5-flash",
-    "gemini-flash-latest",
-)
+AKTIF_MODELLER = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+]
 
 def temiz_ayar():
     if types is None:
@@ -161,6 +162,17 @@ def temiz_ayar():
     except Exception:
         return None
 
+def aday_modelleri_getir(client) -> list[str]:
+    liste = list(AKTIF_MODELLER)
+    try:
+        for m in client.models.list():
+            ad = (getattr(m, "name", "") or "").replace("models/", "")
+            if "flash" in ad and "image" not in ad and "audio" not in ad and ad not in liste:
+                liste.append(ad)
+    except Exception:
+        pass
+    return liste
+
 def gemini_metin_yanit(soru: str) -> tuple[str, str]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -169,7 +181,7 @@ def gemini_metin_yanit(soru: str) -> tuple[str, str]:
         return "Sunucu paketi eksik.", "Sunucuda google-genai paketi yuklu degil."
     client = genai.Client(api_key=api_key)
     son_hata = ""
-    for model_adi in AKTIF_MODELLER:
+    for model_adi in aday_modelleri_getir(client):
         try:
             yanit = client.models.generate_content(
                 model=model_adi,
@@ -178,9 +190,9 @@ def gemini_metin_yanit(soru: str) -> tuple[str, str]:
             )
             if yanit and yanit.text:
                 temiz = yanit.text.strip()
-                return temiz, temiz
+                return temiz, f"[{model_adi}] {temiz}"
         except Exception as e:
-            son_hata = str(e)
+            son_hata = f"{model_adi}: {e}"
             continue
     return "Su an baglanti kuramadim, tekrar dener misin?", f"AI hatasi: {son_hata}"
 
@@ -198,7 +210,7 @@ def gemini_ses_yanit(wav_bayt: bytes) -> tuple[str, str]:
     client = genai.Client(api_key=api_key)
     ses_parcasi = types.Part.from_bytes(data=temiz_wav, mime_type="audio/wav")
     son_hata = ""
-    for model_adi in AKTIF_MODELLER:
+    for model_adi in aday_modelleri_getir(client):
         try:
             yanit = client.models.generate_content(
                 model=model_adi,
@@ -210,9 +222,9 @@ def gemini_ses_yanit(wav_bayt: bytes) -> tuple[str, str]:
             )
             if yanit and yanit.text:
                 temiz = yanit.text.strip()
-                return temiz, temiz
+                return temiz, f"[{model_adi}] {temiz}"
         except Exception as e:
-            son_hata = str(e)
+            son_hata = f"{model_adi}: {e}"
             continue
     return "Sesini aldim ama su an yanit uretemedim.", f"Sesli AI hatasi ({len(temiz_wav)}B): {son_hata}"
 
@@ -521,70 +533,4 @@ HTML_PANEL = """<!DOCTYPE html>
     }
 
     async function ifadeSec(mod, soz) {
-      const fd = new FormData();
-      fd.append('mod', mod);
-      fd.append('soz', soz);
-      const res = await fetch('/ifade', { method: 'POST', body: fd });
-      const data = await res.json();
-      if (data.ok) {
-        bildirimGoster('🤖 Sentio modu güncellendi: ' + mod);
-        durumYenile();
-      }
-    }
-
-    async function alarmKapat() {
-      await fetch('/alarm-kapat', { method: 'POST' });
-      bildirimGoster('Uyarı kapatıldı.');
-      durumYenile();
-    }
-
-    async function anonsGonder(mesaj, formEl) {
-      if (!mesaj || !mesaj.trim()) return;
-      const btn = formEl ? formEl.querySelector('button') : null;
-      if (btn) { btn.disabled = true; btn.textContent = 'Sentio Hazırlanıyor...'; }
-      try {
-        const fd = new FormData();
-        fd.append('mesaj', mesaj);
-        const res = await fetch('/anons', { method: 'POST', body: fd });
-        const data = await res.json();
-        if (data.ok) {
-          bildirimGoster((data.ses ? '🔊 Ses Hazır (' + data.bilgi + '): ' : '⚠️ ' + data.bilgi + ' -> ') + mesaj);
-          if (formEl) formEl.reset();
-          durumYenile();
-        }
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = "🔊 Sentio'ya Söylet"; }
-      }
-    }
-
-    async function aiSor(soru, formEl) {
-      if (!soru || !soru.trim()) return;
-      const btn = formEl.querySelector('button');
-      btn.disabled = true;
-      btn.textContent = 'Sentio Düşünüyor...';
-      try {
-        const fd = new FormData();
-        fd.append('soru', soru);
-        const res = await fetch('/metin-sor', { method: 'POST', body: fd });
-        const data = await res.json();
-        if (data.ok) {
-          bildirimGoster((data.ses ? '🔊 Ses Hazır (' + data.bilgi + '): ' : '⚠️ ' + data.bilgi + ' -> ') + data.cevap);
-          formEl.reset();
-          durumYenile();
-        }
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '🧠 AI Yanıtla ve Seslendir';
-      }
-    }
-
-    durumYenile();
-    setInterval(durumYenile, 2000);
-  </script>
-</body>
-</html>
-"""
-
-@app.get("/panel", response_class=HTMLResponse)
-def panel_sayfasi():
-    return HTML_PANEL
+      const fd
