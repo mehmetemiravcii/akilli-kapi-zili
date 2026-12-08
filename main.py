@@ -18,7 +18,7 @@ except Exception:
     genai = None
     types = None
 
-app = FastAPI(title="Sentio - Akilli Ev Koruyucusu AI")
+app = FastAPI(title="Sentio - Arkadas Robot & Ev Koruyucusu")
 
 TR_SAAT_DILIMI = timezone(timedelta(hours=3))
 
@@ -33,8 +33,9 @@ durum_verisi = {
     "id": 1,
     "saat": simdiki_saat(),
     "tur": "HAZIR",
-    "baslik": "SENTIO HAZIR",
-    "metin": "BOOT basili tut: Konus",
+    "ifade": "NORMAL",
+    "baslik": "SENTIO UYANIK VE HAZIR",
+    "metin": "BOOT basili tut: Sesli sohbet",
     "ses_var": False,
     "zil_aktif": False,
     "acil_aktif": False,
@@ -81,15 +82,17 @@ async def metni_pcm_yap(metin: str) -> bytes:
         return b""
 
 SENTIO_ROL = (
-    "Sen Sentio adinda sevimli, zeki ve sicakkanli bir masaustu arkadas robotu ve ev koruyucususun. "
-    "Kullaniciya samimi, kisa ve net Turkce yanit ver (en fazla 2 cumle). "
-    "Emoji kullanma cunku yanitin sesli okunacak."
+    "Sen Sentio adinda sevimli, zeki, esprili ve sicakkanli bir masaustu arkadas robotu ve ev koruyucususun. "
+    "Kullaniciya samimi, kisa ve dogal Turkce yanit ver (en fazla 2 cumle). "
+    "Emoji kullanma cunku yanitin hoparlorden sesli okunacak."
 )
 
 def gemini_metin_yanit(soru: str) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key or genai is None:
-        return f"Mesajiniz alindi: {soru}"
+    if not api_key:
+        return "Render panelinde GEMINI_API_KEY henuz tanimlanmamis."
+    if genai is None:
+        return "Sunucuda google-genai paketi eksik, requirements.txt guncellenmeli."
     client = genai.Client(api_key=api_key)
     for model_adi in ("gemini-2.5-flash", "gemini-2.0-flash"):
         try:
@@ -101,12 +104,14 @@ def gemini_metin_yanit(soru: str) -> str:
                 return yanit.text.strip()
         except Exception:
             continue
-    return f"Mesajiniz iletildi: {soru}"
+    return "Yapay zeka servisine su an ulasilamadi, API anahtarini kontrol edelim."
 
 def gemini_ses_yanit(wav_bayt: bytes) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key or genai is None or types is None:
-        return "Sesini duydum ama yapay zeka anahtari ayarlanmamis."
+    if not api_key:
+        return "Sesini duydum ama Render ayarlarinda GEMINI_API_KEY eksik."
+    if genai is None or types is None:
+        return "Sesini duydum ama sunucuda google-genai paketi yuklu degil."
     client = genai.Client(api_key=api_key)
     ses_parcasi = types.Part.from_bytes(data=wav_bayt, mime_type="audio/wav")
     for model_adi in ("gemini-2.5-flash", "gemini-2.0-flash"):
@@ -114,7 +119,7 @@ def gemini_ses_yanit(wav_bayt: bytes) -> str:
             yanit = client.models.generate_content(
                 model=model_adi,
                 contents=[
-                    f"{SENTIO_ROL} Kullanicinin ses kaydini dinle ve dogrudan cevap ver. Eger ses anlasilmiyorsa nazikce tekrar etmesini iste.",
+                    f"{SENTIO_ROL} Kullanicinin ses kaydini dinle ve dogrudan cevap ver. Ses anlasilmiyorsa nazikce tekrar etmesini iste.",
                     ses_parcasi,
                 ],
             )
@@ -122,28 +127,36 @@ def gemini_ses_yanit(wav_bayt: bytes) -> str:
                 return yanit.text.strip()
         except Exception:
             continue
-    return "Sesini aldim ancak su an yanit olusturamadim, tekrar dener misin?"
+    return "Sesini aldim ama API anahtari veya baglanti nedeniyle yanit uretemedim."
 
 @app.get("/")
 def ana_sayfa():
-    return {"durum": "aktif", "mesaj": "Sentio Ev Koruyucusu AI Hazir Kral!"}
+    api_hazir = bool(os.environ.get("GEMINI_API_KEY", "").strip()) and (genai is not None)
+    return {
+        "durum": "aktif",
+        "robot": "Sentio",
+        "gemini_hazir": api_hazir,
+        "gtts_hazir": gTTS is not None,
+    }
 
 @app.get("/durum")
 def durum_getir():
     durum_verisi["saat"] = simdiki_saat()
-    return {**durum_verisi, "gecmis": olay_gecmisi}
+    api_hazir = bool(os.environ.get("GEMINI_API_KEY", "").strip()) and (genai is not None)
+    return {**durum_verisi, "gemini_hazir": api_hazir, "gecmis": olay_gecmisi}
 
 @app.post("/zil-cal")
 def zil_cal():
     durum_verisi["id"] += 1
     durum_verisi["saat"] = simdiki_saat()
     durum_verisi["tur"] = "ZIL"
-    durum_verisi["baslik"] = "KAPI ZILI CALINDI!"
-    durum_verisi["metin"] = "Kapida biri var! Panelden yanit verebilirsiniz."
+    durum_verisi["ifade"] = "ZIL"
+    durum_verisi["baslik"] = "MISAFIR BILDIRIMI (KAPI ZILI)"
+    durum_verisi["metin"] = "Kapida biri var! Sentio sizi bilgilendiriyor."
     durum_verisi["ses_var"] = False
     durum_verisi["zil_aktif"] = True
     durum_verisi["acil_aktif"] = False
-    kayit_ekle("ZIL", "Kapida zile basildi (Siyah Buton)")
+    kayit_ekle("ZIL", "Siyah butona basildi (Misafir / Kapi Zili)")
     return {"ok": True, "id": durum_verisi["id"]}
 
 @app.post("/acil-durum")
@@ -151,12 +164,13 @@ def acil_durum():
     durum_verisi["id"] += 1
     durum_verisi["saat"] = simdiki_saat()
     durum_verisi["tur"] = "ACIL"
-    durum_verisi["baslik"] = "ACIL DURUM CAGRISI!"
-    durum_verisi["metin"] = "ACIL DURUM! Hemen kontrol edin!"
+    durum_verisi["ifade"] = "ACIL"
+    durum_verisi["baslik"] = "ACIL DURUM YARDIM CAGRISI!"
+    durum_verisi["metin"] = "ACIL DURUM BUTONUNA BASILDI! Hemen kontrol edin!"
     durum_verisi["ses_var"] = False
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = True
-    kayit_ekle("ACIL", "ACIL DURUM BUTONUNA BASILDI (Kirmizi Buton)")
+    kayit_ekle("ACIL", "Kirmizi Acil Durum butonuna basildi!")
     return {"ok": True, "id": durum_verisi["id"]}
 
 @app.post("/alarm-kapat")
@@ -164,13 +178,33 @@ def alarm_kapat():
     durum_verisi["id"] += 1
     durum_verisi["saat"] = simdiki_saat()
     durum_verisi["tur"] = "HAZIR"
-    durum_verisi["baslik"] = "SENTIO HAZIR"
-    durum_verisi["metin"] = "Alarm susturuldu. Sistem beklemede."
+    durum_verisi["ifade"] = "NORMAL"
+    durum_verisi["baslik"] = "SENTIO UYANIK VE HAZIR"
+    durum_verisi["metin"] = "Uyari kapatildi. Ev koruyucusu aktif."
     durum_verisi["ses_var"] = False
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = False
-    kayit_ekle("BILGI", "Alarm ev sahibi tarafindan kapatildi")
+    kayit_ekle("BILGI", "Uyari / Alarm kapatildi")
     return {"ok": True}
+
+@app.post("/ifade")
+async def ifade_degistir(mod: str = Form(...), soz: str = Form("")):
+    global son_pcm_verisi
+    secilen = mod.strip().upper()
+    pcm = await metni_pcm_yap(soz.strip()) if soz.strip() else b""
+    son_pcm_verisi = pcm
+
+    durum_verisi["id"] += 1
+    durum_verisi["saat"] = simdiki_saat()
+    durum_verisi["tur"] = "IFADE"
+    durum_verisi["ifade"] = secilen
+    durum_verisi["baslik"] = f"SENTIO MODU: {secilen}"
+    durum_verisi["metin"] = tft_metin_temizle(soz.strip() or f"Mod degisti: {secilen}")[:90]
+    durum_verisi["ses_var"] = len(pcm) > 0
+    durum_verisi["zil_aktif"] = False
+    durum_verisi["acil_aktif"] = False
+    kayit_ekle("MOD", f"Sentio ifadesi: {secilen}" + (f" ({soz})" if soz else ""))
+    return {"ok": True, "mod": secilen, "ses": len(pcm) > 0}
 
 @app.get("/ses-pcm")
 def ses_pcm_getir():
@@ -206,12 +240,13 @@ async def anons_gonder(mesaj: str = Form(...)):
     durum_verisi["id"] += 1
     durum_verisi["saat"] = simdiki_saat()
     durum_verisi["tur"] = "ANONS"
-    durum_verisi["baslik"] = "EV SAHIBI MESAJI"
+    durum_verisi["ifade"] = "MUTLU"
+    durum_verisi["baslik"] = "SENTIO KONUSUYOR"
     durum_verisi["metin"] = tft_metin_temizle(temiz_mesaj)[:90]
     durum_verisi["ses_var"] = len(pcm) > 0
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = False
-    kayit_ekle("ANONS", temiz_mesaj)
+    kayit_ekle("SESLEN", temiz_mesaj)
     return {"ok": True, "mesaj": temiz_mesaj, "ses": len(pcm) > 0}
 
 @app.post("/metin-sor")
@@ -227,6 +262,7 @@ async def metin_sor(soru: str = Form(...)):
     durum_verisi["id"] += 1
     durum_verisi["saat"] = simdiki_saat()
     durum_verisi["tur"] = "AI"
+    durum_verisi["ifade"] = "MUTLU"
     durum_verisi["baslik"] = "SENTIO AI YANITI"
     durum_verisi["metin"] = tft_metin_temizle(cevap)[:90]
     durum_verisi["ses_var"] = len(pcm) > 0
@@ -240,82 +276,101 @@ HTML_PANEL = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sentio • Ev Koruyucusu AI</title>
+  <title>Sentio • Arkadaş Robot & Ev Koruyucusu</title>
   <style>
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-    body { margin: 0; background: #090d16; color: #f1f5f9; padding: 16px; display: flex; justify-content: center; }
+    body { margin: 0; background: #070b14; color: #f1f5f9; padding: 16px; display: flex; justify-content: center; }
     .wrap { width: 100%; max-width: 520px; }
     .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
-    .title { font-size: 20px; font-weight: 700; color: #38bdf8; }
+    .title { font-size: 20px; font-weight: 800; background: linear-gradient(90deg, #38bdf8, #34d399); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
     .badge { padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #064e3b; color: #34d399; }
     .badge.zil { background: #78350f; color: #fde68a; animation: pulse 1s infinite; }
     .badge.acil { background: #7f1d1d; color: #fecaca; animation: pulse .5s infinite; }
     @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .4; } }
-    .card { background: #111827; border: 1px solid #1f2937; border-radius: 16px; padding: 16px; margin-bottom: 14px; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+    .warn-bar { display: none; background: #451a03; border: 1px solid #f59e0b; color: #fde68a; padding: 10px 12px; border-radius: 12px; font-size: 12px; margin-bottom: 12px; }
+    .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 18px; padding: 16px; margin-bottom: 14px; box-shadow: 0 10px 28px rgba(0,0,0,.4); }
     .card.zil-box { border-color: #f59e0b; background: #1f1910; }
     .card.acil-box { border-color: #ef4444; background: #260e12; }
-    .sec-title { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: #94a3b8; margin: 0 0 12px 0; font-weight: 700; }
-    .status-main { font-size: 18px; font-weight: 700; color: #fff; margin-bottom: 4px; }
+    .sec-title { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #94a3b8; margin: 0 0 12px 0; font-weight: 700; }
+    .status-main { font-size: 17px; font-weight: 700; color: #fff; margin-bottom: 4px; }
     .status-sub { font-size: 14px; color: #cbd5e1; }
+    .mood-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    .btn-mood { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 10px 6px; border-radius: 14px; font-size: 12px; font-weight: 600; text-align: center; }
+    .btn-mood span { display: block; font-size: 20px; margin-bottom: 4px; }
     .quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
-    button { border: none; border-radius: 12px; padding: 12px; font-size: 14px; font-weight: 600; cursor: pointer; transition: transform .08s, opacity .2s; }
-    button:active { transform: scale(.98); }
+    button { border: none; border-radius: 12px; padding: 12px; font-size: 13px; font-weight: 600; cursor: pointer; transition: transform .08s, opacity .2s; }
+    button:active { transform: scale(.97); }
     button:disabled { opacity: .55; cursor: not-allowed; }
     .btn-quick { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; text-align: left; }
-    .btn-primary { width: 100%; background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; }
-    .btn-ai { width: 100%; background: linear-gradient(135deg, #059669, #10b981); color: #fff; }
+    .btn-primary { width: 100%; background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; font-size: 14px; }
+    .btn-ai { width: 100%; background: linear-gradient(135deg, #059669, #10b981); color: #fff; font-size: 14px; }
     .btn-stop { width: 100%; margin-top: 12px; background: #dc2626; color: #fff; display: none; }
-    input[type=text] { width: 100%; padding: 13px; border-radius: 12px; border: 1px solid #334155; background: #090d16; color: #fff; font-size: 15px; margin-bottom: 10px; outline: none; }
+    input[type=text] { width: 100%; padding: 13px; border-radius: 12px; border: 1px solid #334155; background: #070b14; color: #fff; font-size: 14px; margin-bottom: 10px; outline: none; }
     input[type=text]:focus { border-color: #38bdf8; }
     .toast { display: none; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 12px; background: #0f2942; border: 1px solid #0284c7; color: #bae6fd; }
-    .log-item { padding: 9px 0; border-bottom: 1px solid #1f2937; font-size: 13px; display: flex; gap: 8px; }
+    .log-item { padding: 9px 0; border-bottom: 1px solid #1e293b; font-size: 13px; display: flex; gap: 8px; }
     .log-item:last-child { border-bottom: none; }
-    .tag { font-weight: 700; color: #38bdf8; min-width: 58px; }
+    .tag { font-weight: 700; color: #38bdf8; min-width: 68px; }
     .tag.ZIL { color: #fbbf24; }
     .tag.ACIL { color: #f87171; }
     .tag.AI, .tag.SESLI { color: #34d399; }
+    .tag.MOD { color: #c084fc; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="header">
-      <div class="title">Sentio • Ev Koruyucusu</div>
+      <div class="title">Sentio • Arkadaş Robot</div>
       <div id="connBadge" class="badge">CANLI • --:--</div>
+    </div>
+
+    <div id="apiWarn" class="warn-bar">
+      ⚠️ <b>GEMINI_API_KEY Eksik:</b> Render panelindeki Environment sekmesinden API anahtarını eklediğinde yapay zeka sohbeti aktif olur.
     </div>
 
     <div id="toast" class="toast"></div>
 
     <div id="statusCard" class="card">
-      <div class="sec-title">Robot Durumu</div>
-      <div id="stBaslik" class="status-main">Yükleniyor...</div>
-      <div id="stMetin" class="status-sub">Sunucuya bağlanılıyor...</div>
-      <button id="stopBtn" class="btn-stop" onclick="alarmKapat()">🔕 Alarmı / Uyarıyı Kapat</button>
+      <div class="sec-title">Sentio Canlı Durumu</div>
+      <div id="stBaslik" class="status-main">Bağlanılıyor...</div>
+      <div id="stMetin" class="status-sub">Lütfen bekleyin...</div>
+      <button id="stopBtn" class="btn-stop" onclick="alarmKapat()">🔕 Uyarıyı / Alarmı Sustur</button>
     </div>
 
     <div class="card">
-      <div class="sec-title">Sentio Üzerinden Sesli Konuş</div>
+      <div class="sec-title">Sentio Yüz İfadesi & Ruh Hali</div>
+      <div class="mood-grid">
+        <button class="btn-mood" onclick="ifadeSec('MUTLU', 'Harika bir gün, yanındayım!')"><span>😊</span>Mutlu</button>
+        <button class="btn-mood" onclick="ifadeSec('HAVALI', 'Ev koruyucusu görev başında!')"><span>😎</span>Koruyucu</button>
+        <button class="btn-mood" onclick="ifadeSec('NORMAL', '')"><span>🤖</span>Uyanık</button>
+        <button class="btn-mood" onclick="ifadeSec('UYKU', 'Biraz dinleniyorum, ihtiyacın olursa buradayım.')"><span>😴</span>Uyku</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="sec-title">Sentio Üzerinden Sesli Karşılama & Hatırlatıcı</div>
       <div class="quick-grid">
-        <button class="btn-quick" onclick="anonsGonder('Hoş geldiniz, hemen kapıyı açıyorum.')">🚪 Hemen açıyorum</button>
-        <button class="btn-quick" onclick="anonsGonder('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.')">📦 Kapıya bırakın</button>
-        <button class="btn-quick" onclick="anonsGonder('Şu an müsait değilim, daha sonra geliniz.')">⏳ Müsait değilim</button>
-        <button class="btn-quick" onclick="anonsGonder('Bir dakika bekleyin, geliyorum.')">👋 1 dk bekleyin</button>
+        <button class="btn-quick" onclick="anonsGonder('Hoş geldiniz! Sentio ev koruyucusu sizi selamlıyor.')">✨ Misafir Karşıla</button>
+        <button class="btn-quick" onclick="anonsGonder('Küçük bir mola verip bir bardak su içme zamanı!')">💧 Su & Mola Hatırlat</button>
+        <button class="btn-quick" onclick="anonsGonder('İlaç ve sağlık kontrolü saatiniz geldi, lütfen unutmayın.')">💊 İlaç Hatırlatıcı</button>
+        <button class="btn-quick" onclick="anonsGonder('Her şey yolunda, güvenlik sistemi aktif durumda.')">🛡️ Güvenlik Raporu</button>
       </div>
       <form onsubmit="event.preventDefault(); anonsGonder(this.mesaj.value, this);">
-        <input type="text" name="mesaj" placeholder="Sentio hoparlöründen okunacak mesaj..." required>
+        <input type="text" name="mesaj" placeholder="Sentio'nun kendi sesiyle söylemesini istediğin cümle..." required>
         <button type="submit" class="btn-primary">🔊 Sentio'ya Söylet</button>
       </form>
     </div>
 
     <div class="card">
-      <div class="sec-title">Sentio AI Asistana Yaz</div>
+      <div class="sec-title">Sentio AI Asistana Sor</div>
       <form onsubmit="event.preventDefault(); aiSor(this.soru.value, this);">
-        <input type="text" name="soru" placeholder="Sentio'ya bir soru sorun veya komut verin..." required>
-        <button type="submit" class="btn-ai">✨ AI Yanıtla ve Seslendir</button>
+        <input type="text" name="soru" placeholder="Sentio'ya sohbet sorusu sor, şaka iste veya komut ver..." required>
+        <button type="submit" class="btn-ai">🧠 AI Yanıtla ve Seslendir</button>
       </form>
     </div>
 
     <div class="card">
-      <div class="sec-title">Canlı Etkileşim Geçmişi</div>
+      <div class="sec-title">Etkileşim & Güvenlik Günlüğü</div>
       <div id="logList">Henüz kayıt yok.</div>
     </div>
   </div>
@@ -334,6 +389,7 @@ HTML_PANEL = """<!DOCTYPE html>
         const d = await res.json();
         document.getElementById('stBaslik').textContent = d.baslik;
         document.getElementById('stMetin').textContent = d.metin;
+        document.getElementById('apiWarn').style.display = d.gemini_hazir ? 'none' : 'block';
 
         const badge = document.getElementById('connBadge');
         const card = document.getElementById('statusCard');
@@ -348,7 +404,7 @@ HTML_PANEL = """<!DOCTYPE html>
           card.classList.add('acil-box');
           stopBtn.style.display = 'block';
         } else if (d.zil_aktif) {
-          badge.textContent = '🔔 ZİL ÇALIYOR • ' + d.saat;
+          badge.textContent = '🔔 MİSAFİR / ZİL • ' + d.saat;
           badge.classList.add('zil');
           card.classList.add('zil-box');
           stopBtn.style.display = 'block';
@@ -365,23 +421,35 @@ HTML_PANEL = """<!DOCTYPE html>
       } catch (e) {}
     }
 
+    async function ifadeSec(mod, soz) {
+      const fd = new FormData();
+      fd.append('mod', mod);
+      fd.append('soz', soz);
+      const res = await fetch('/ifade', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (data.ok) {
+        bildirimGoster('🤖 Sentio modu güncellendi: ' + mod);
+        durumYenile();
+      }
+    }
+
     async function alarmKapat() {
       await fetch('/alarm-kapat', { method: 'POST' });
-      bildirimGoster('Uyari kapatildi.');
+      bildirimGoster('Uyarı kapatıldı.');
       durumYenile();
     }
 
     async function anonsGonder(mesaj, formEl) {
       if (!mesaj || !mesaj.trim()) return;
       const btn = formEl ? formEl.querySelector('button') : null;
-      if (btn) { btn.disabled = true; btn.textContent = 'Gönderiliyor...'; }
+      if (btn) { btn.disabled = true; btn.textContent = 'Sentio Hazırlanıyor...'; }
       try {
         const fd = new FormData();
         fd.append('mesaj', mesaj);
         const res = await fetch('/anons', { method: 'POST', body: fd });
         const data = await res.json();
         if (data.ok) {
-          bildirimGoster((data.ses ? '🔊 Sesle iletildi: ' : '📺 Ekrana iletildi: ') + mesaj);
+          bildirimGoster((data.ses ? '🔊 Sentio Seslendirdi: ' : '📺 Ekrana Yazıldı: ') + mesaj);
           if (formEl) formEl.reset();
           durumYenile();
         }
@@ -407,7 +475,7 @@ HTML_PANEL = """<!DOCTYPE html>
         }
       } finally {
         btn.disabled = false;
-        btn.textContent = '✨ AI Yanıtla ve Seslendir';
+        btn.textContent = '🧠 AI Yanıtla ve Seslendir';
       }
     }
 
