@@ -1,5 +1,6 @@
 import io
 import os
+import wave
 from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, Response
@@ -58,6 +59,23 @@ def kayit_ekle(tur: str, detay: str):
     olay_gecmisi.insert(0, {"saat": simdiki_saat(), "tur": tur, "detay": detay})
     del olay_gecmisi[25:]
 
+def wav_standartlastir(wav_veri: bytes) -> bytes:
+    """ESP32'den gelen WAV verisini 16kHz 16-bit mono standart RIFF WAV olarak onarir."""
+    if len(wav_veri) <= 44:
+        return b""
+    ham_pcm = wav_veri[44:]
+    if len(ham_pcm) % 2 == 1:
+        ham_pcm = ham_pcm[:-1]
+    if len(ham_pcm) < 3200:
+        return b""
+    cikti = io.BytesIO()
+    with wave.open(cikti, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(ham_pcm)
+    return cikti.getvalue()
+
 def gtts_senkron_mp3(metin: str, tld_alan: str) -> bytes:
     buf = io.BytesIO()
     tts = gTTS(text=metin, lang="tr", tld=tld_alan)
@@ -68,7 +86,6 @@ async def metni_pcm_yap(metin: str) -> bytes:
     hatalar = []
     mp3_veri = b""
 
-    # 1. Yontem: edge-tts (Dogal Turkce ses)
     try:
         mp3_buf = io.BytesIO()
         communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
@@ -79,7 +96,6 @@ async def metni_pcm_yap(metin: str) -> bytes:
     except Exception as e:
         hatalar.append(f"edge:{type(e).__name__}")
 
-    # 2. Yontem: gTTS (com.tr ve com yedekleri)
     if not mp3_veri and gTTS is not None:
         for tld_alan in ("com.tr", "com"):
             try:
@@ -93,7 +109,6 @@ async def metni_pcm_yap(metin: str) -> bytes:
         durum_verisi["tts_bilgi"] = "TTS Uretim Hatasi: " + ", ".join(hatalar)
         return b""
 
-    # MP3 -> 16000 Hz, Mono, 16-bit PCM donusumu
     if miniaudio is not None:
         try:
             decoded = miniaudio.decode(
@@ -136,26 +151,22 @@ SENTIO_ROL = (
 AKTIF_MODELLER = (
     "gemini-2.5-flash",
     "gemini-flash-latest",
-    "gemini-3.5-flash-lite",
 )
 
-def hizli_ayar():
+def temiz_ayar():
     if types is None:
         return None
     try:
-        return types.GenerateContentConfig(
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
-            max_output_tokens=140,
-        )
+        return types.GenerateContentConfig(max_output_tokens=140)
     except Exception:
         return None
 
-def gemini_metin_yanit(soru: str) -> str:
+def gemini_metin_yanit(soru: str) -> tuple[str, str]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return "Render panelinde GEMINI_API_KEY eksik."
+        return "API anahtari ayarlanmamis.", "Render panelinde GEMINI_API_KEY eksik."
     if genai is None:
-        return "Sunucuda google-genai paketi yuklu degil."
+        return "Sunucu paketi eksik.", "Sunucuda google-genai paketi yuklu degil."
     client = genai.Client(api_key=api_key)
     son_hata = ""
     for model_adi in AKTIF_MODELLER:
@@ -163,23 +174,29 @@ def gemini_metin_yanit(soru: str) -> str:
             yanit = client.models.generate_content(
                 model=model_adi,
                 contents=f"{SENTIO_ROL}\nKullanici mesaji: {soru}",
-                config=hizli_ayar(),
+                config=temiz_ayar(),
             )
             if yanit and yanit.text:
-                return yanit.text.strip()
+                temiz = yanit.text.strip()
+                return temiz, temiz
         except Exception as e:
             son_hata = str(e)
             continue
-    return f"AI hatasi: {son_hata[:80]}"
+    return "Su an baglanti kuramadim, tekrar dener misin?", f"AI hatasi: {son_hata}"
 
-def gemini_ses_yanit(wav_bayt: bytes) -> str:
+def gemini_ses_yanit(wav_bayt: bytes) -> tuple[str, str]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return "Render ayarlarinda GEMINI_API_KEY eksik."
+        return "API anahtari eksik.", "Render ayarlarinda GEMINI_API_KEY eksik."
     if genai is None or types is None:
-        return "Sunucuda google-genai paketi yuklu degil."
+        return "Sunucu paketi eksik.", "Sunucuda google-genai paketi yuklu degil."
+
+    temiz_wav = wav_standartlastir(wav_bayt)
+    if not temiz_wav:
+        return "Sesin cok kisa geldi, tekrar soyler misin?", f"Gecersiz WAV verisi ({len(wav_bayt)} bayt)"
+
     client = genai.Client(api_key=api_key)
-    ses_parcasi = types.Part.from_bytes(data=wav_bayt, mime_type="audio/wav")
+    ses_parcasi = types.Part.from_bytes(data=temiz_wav, mime_type="audio/wav")
     son_hata = ""
     for model_adi in AKTIF_MODELLER:
         try:
@@ -189,14 +206,15 @@ def gemini_ses_yanit(wav_bayt: bytes) -> str:
                     f"{SENTIO_ROL} Kullanicinin ses kaydini dinle ve dogrudan cevap ver.",
                     ses_parcasi,
                 ],
-                config=hizli_ayar(),
+                config=temiz_ayar(),
             )
             if yanit and yanit.text:
-                return yanit.text.strip()
+                temiz = yanit.text.strip()
+                return temiz, temiz
         except Exception as e:
             son_hata = str(e)
             continue
-    return f"Sesli AI hatasi: {son_hata[:80]}"
+    return "Sesini aldim ama su an yanit uretemedim.", f"Sesli AI hatasi ({len(temiz_wav)}B): {son_hata}"
 
 @app.get("/")
 def ana_sayfa():
@@ -292,17 +310,17 @@ async def sesli_sor(request: Request):
     if not wav_veri or len(wav_veri) < 100:
         return Response(content=b"", media_type="application/octet-stream", headers={"Content-Length": "0"})
 
-    cevap = gemini_ses_yanit(wav_veri)
-    pcm = await metni_pcm_yap(cevap)
+    sesli_cevap, log_detay = gemini_ses_yanit(wav_veri)
+    pcm = await metni_pcm_yap(sesli_cevap)
     son_pcm_verisi = pcm
 
     durum_verisi["saat"] = simdiki_saat()
     durum_verisi["tur"] = "SESLI"
     durum_verisi["baslik"] = "SENTIO SESLI SOHBET"
-    durum_verisi["metin"] = tft_metin_temizle(cevap)[:90]
+    durum_verisi["metin"] = tft_metin_temizle(sesli_cevap)[:90]
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = False
-    kayit_ekle("SESLI", f"Sentio: {cevap} [{durum_verisi['tts_bilgi']}]")
+    kayit_ekle("SESLI", f"Sentio: {log_detay} [{durum_verisi['tts_bilgi']}]")
     return Response(
         content=pcm,
         media_type="application/octet-stream",
@@ -337,20 +355,20 @@ async def metin_sor(soru: str = Form(...)):
     if not temiz_soru:
         return {"ok": False, "hata": "Bos soru"}
 
-    cevap = gemini_metin_yanit(temiz_soru)
-    pcm = await metni_pcm_yap(cevap)
+    sesli_cevap, log_detay = gemini_metin_yanit(temiz_soru)
+    pcm = await metni_pcm_yap(sesli_cevap)
     son_pcm_verisi = pcm
     durum_verisi["id"] += 1
     durum_verisi["saat"] = simdiki_saat()
     durum_verisi["tur"] = "AI"
     durum_verisi["ifade"] = "MUTLU"
     durum_verisi["baslik"] = "SENTIO AI YANITI"
-    durum_verisi["metin"] = tft_metin_temizle(cevap)[:90]
+    durum_verisi["metin"] = tft_metin_temizle(sesli_cevap)[:90]
     durum_verisi["ses_var"] = len(pcm) > 0
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = False
-    kayit_ekle("AI", f"{temiz_soru} -> {cevap} [{durum_verisi['tts_bilgi']}]")
-    return {"ok": True, "cevap": cevap, "ses": len(pcm) > 0, "bayt": len(pcm), "bilgi": durum_verisi["tts_bilgi"]}
+    kayit_ekle("AI", f"{temiz_soru} -> {log_detay} [{durum_verisi['tts_bilgi']}]")
+    return {"ok": True, "cevap": sesli_cevap, "ses": len(pcm) > 0, "bayt": len(pcm), "bilgi": durum_verisi["tts_bilgi"]}
 
 HTML_PANEL = """<!DOCTYPE html>
 <html lang="tr">
