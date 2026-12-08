@@ -50,21 +50,24 @@ def kayit_ekle(tur: str, detay: str):
 
 async def metni_pcm_yap(metin: str) -> bytes:
     mp3_buf = io.BytesIO()
-    try:
-        communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                mp3_buf.write(chunk["data"])
-    except Exception:
-        mp3_buf = io.BytesIO()
-
-    if mp3_buf.getbuffer().nbytes == 0 and gTTS is not None:
+    # 1. Once gTTS (Render bulut sunucularinda en kararli Turkce TTS)
+    if gTTS is not None:
         try:
-            mp3_buf = io.BytesIO()
             tts = gTTS(text=metin, lang="tr")
             tts.write_to_fp(mp3_buf)
         except Exception:
-            return b""
+            mp3_buf = io.BytesIO()
+
+    # 2. Yedek olarak edge-tts
+    if mp3_buf.getbuffer().nbytes == 0:
+        try:
+            mp3_buf = io.BytesIO()
+            communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    mp3_buf.write(chunk["data"])
+        except Exception:
+            mp3_buf = io.BytesIO()
 
     if mp3_buf.getbuffer().nbytes == 0:
         return b""
@@ -87,14 +90,22 @@ SENTIO_ROL = (
     "Emoji kullanma cunku yanitin hoparlorden sesli okunacak."
 )
 
+AKTIF_MODELLER = (
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-latest",
+)
+
 def gemini_metin_yanit(soru: str) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return "Render panelinde GEMINI_API_KEY henuz tanimlanmamis."
+        return "Render panelinde GEMINI_API_KEY eksik."
     if genai is None:
-        return "Sunucuda google-genai paketi eksik, requirements.txt guncellenmeli."
+        return "Sunucuda google-genai paketi yuklu degil."
     client = genai.Client(api_key=api_key)
-    for model_adi in ("gemini-2.5-flash", "gemini-2.0-flash"):
+    son_hata = ""
+    for model_adi in AKTIF_MODELLER:
         try:
             yanit = client.models.generate_content(
                 model=model_adi,
@@ -102,19 +113,21 @@ def gemini_metin_yanit(soru: str) -> str:
             )
             if yanit and yanit.text:
                 return yanit.text.strip()
-        except Exception:
+        except Exception as e:
+            son_hata = str(e)
             continue
-    return "Yapay zeka servisine su an ulasilamadi, API anahtarini kontrol edelim."
+    return f"AI hatasi: {son_hata[:90]}"
 
 def gemini_ses_yanit(wav_bayt: bytes) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return "Sesini duydum ama Render ayarlarinda GEMINI_API_KEY eksik."
+        return "Render ayarlarinda GEMINI_API_KEY eksik."
     if genai is None or types is None:
-        return "Sesini duydum ama sunucuda google-genai paketi yuklu degil."
+        return "Sunucuda google-genai paketi yuklu degil."
     client = genai.Client(api_key=api_key)
     ses_parcasi = types.Part.from_bytes(data=wav_bayt, mime_type="audio/wav")
-    for model_adi in ("gemini-2.5-flash", "gemini-2.0-flash"):
+    son_hata = ""
+    for model_adi in AKTIF_MODELLER:
         try:
             yanit = client.models.generate_content(
                 model=model_adi,
@@ -125,9 +138,10 @@ def gemini_ses_yanit(wav_bayt: bytes) -> str:
             )
             if yanit and yanit.text:
                 return yanit.text.strip()
-        except Exception:
+        except Exception as e:
+            son_hata = str(e)
             continue
-    return "Sesini aldim ama API anahtari veya baglanti nedeniyle yanit uretemedim."
+    return f"Sesli AI hatasi: {son_hata[:90]}"
 
 @app.get("/")
 def ana_sayfa():
@@ -247,7 +261,7 @@ async def anons_gonder(mesaj: str = Form(...)):
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = False
     kayit_ekle("SESLEN", temiz_mesaj)
-    return {"ok": True, "mesaj": temiz_mesaj, "ses": len(pcm) > 0}
+    return {"ok": True, "mesaj": temiz_mesaj, "ses": len(pcm) > 0, "bayt": len(pcm)}
 
 @app.post("/metin-sor")
 async def metin_sor(soru: str = Form(...)):
@@ -269,7 +283,7 @@ async def metin_sor(soru: str = Form(...)):
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = False
     kayit_ekle("AI", f"{temiz_soru} -> {cevap}")
-    return {"ok": True, "cevap": cevap, "ses": len(pcm) > 0}
+    return {"ok": True, "cevap": cevap, "ses": len(pcm) > 0, "bayt": len(pcm)}
 
 HTML_PANEL = """<!DOCTYPE html>
 <html lang="tr">
@@ -449,7 +463,7 @@ HTML_PANEL = """<!DOCTYPE html>
         const res = await fetch('/anons', { method: 'POST', body: fd });
         const data = await res.json();
         if (data.ok) {
-          bildirimGoster((data.ses ? '🔊 Sentio Seslendirdi: ' : '📺 Ekrana Yazıldı: ') + mesaj);
+          bildirimGoster((data.ses ? '🔊 Sentio Seslendirdi (' + data.bayt + ' bayt): ' : '📺 Sadece Yazı: ') + mesaj);
           if (formEl) formEl.reset();
           durumYenile();
         }
