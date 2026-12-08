@@ -16,11 +16,6 @@ app = FastAPI(title="Sentio AI - Akilli Kapi Zili")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else genai.Client()
 
-MODEL_LISTESI = [
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-]
-
 durum = {
     "id": 1,
     "tur": "HAZIR",
@@ -64,7 +59,6 @@ def wav_standartlastir(ham_veri: bytes) -> bytes:
 
 
 def metin_temizle(metin: str) -> str:
-    # Modelin sizdirdigi 0004, 0016 gibi zaman damgasi etiketlerini ve markdown karakterlerini temizle
     temiz = re.sub(r"\b0\d{3}\b", "", metin)
     temiz = re.sub(r"[^\w\s.,!?çğıöşüÇĞİÖŞÜ'\"-]", "", temiz)
     return re.sub(r"\s+", " ", temiz).strip()
@@ -124,7 +118,36 @@ async def metni_pcm_yap(metin: str) -> bytes:
     return proc.stdout
 
 
+def sesi_metne_cevir(wav_veri: bytes) -> str:
+    for model_adi in ["gemini-3.5-flash", "gemini-2.5-flash"]:
+        try:
+            ayar = {"temperature": 0.1, "max_output_tokens": 300}
+            if "2.5" in model_adi:
+                ayar["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+            yanit = client.models.generate_content(
+                model=model_adi,
+                contents=[
+                    types.Part.from_bytes(data=wav_veri, mime_type="audio/wav"),
+                    "Bu ses kaydinda kullanicinin soyledigi Turkce cumleyi hic yorum eklemeden, sadece duz metin olarak yaz.",
+                ],
+                config=types.GenerateContentConfig(**ayar),
+            )
+            metin = metin_temizle(yanit.text or "")
+            if metin:
+                return metin
+        except Exception as e:
+            log_ekle("HATA", f"Ses cozme ({model_adi}): {str(e)[:120]}")
+    return ""
+
+
 def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
+    soru_metni = sesi_metne_cevir(wav_veri)
+    if not soru_metni:
+        return "hata", "Sesini tam anlayamadim, tusa basili tutarak tekrar soyler misin?"
+
+    log_ekle("SORU", soru_metni)
+
     simdi = tr_simdi().strftime("%d.%m.%Y %H:%M")
     gecmis_metin = ""
     if sohbet_gecmisi:
@@ -133,13 +156,12 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
     sistem_komutu = (
         f"Sen Sentio adinda samimi, zeki ve dogal konusan bir akilli kapi zili ve ev asistanisin. "
         f"Su anki gercek tarih ve saat: {simdi} (Turkiye saati). "
-        f"Hava durumu, saat, guncel haber veya bilgi sorulursa mutlaka Google Search aracini kullan ve gercek veriyi soyle; asla tahmin yurutmek yok. "
-        f"Kullanicinin sesli sorusuna 1 veya 2 tam, akici Turkce cumleyle cevap ver. "
+        f"Hava durumu, sicaklik, haber veya guncel bilgi sorulursa mutlaka Google Search aracini kullan ve gercek veriyi soyle. "
+        f"Kullanicinin sorusuna 1 veya 2 tam, akici Turkce cumleyle cevap ver. "
         f"Cumleyi asla yarim birakma; yildiz, markdown veya emoji kullanma." + gecmis_metin
     )
 
-    son_hata = ""
-    for model_adi in MODEL_LISTESI:
+    for model_adi in ["gemini-2.5-flash", "gemini-3.5-flash"]:
         try:
             ayar_param = {
                 "system_instruction": sistem_komutu,
@@ -152,23 +174,19 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
 
             yanit = client.models.generate_content(
                 model=model_adi,
-                contents=[
-                    types.Part.from_bytes(data=wav_veri, mime_type="audio/wav"),
-                    "Kullanicinin sesini dinle, gerekiyorsa Google Search ile guncel bilgiyi kontrol et ve dogal Turkce ile cevap ver.",
-                ],
+                contents=soru_metni,
                 config=types.GenerateContentConfig(**ayar_param),
             )
             metin = metin_temizle(yanit.text or "")
             if metin:
-                sohbet_gecmisi.append(f"Sentio: {metin}")
+                sohbet_gecmisi.append(f"Kullanici: {soru_metni} -> Sentio: {metin}")
                 if len(sohbet_gecmisi) > 6:
                     sohbet_gecmisi.pop(0)
                 return model_adi, metin
         except Exception as e:
-            son_hata = str(e)
+            log_ekle("HATA", f"Yanit ({model_adi}): {str(e)[:120]}")
             continue
 
-    log_ekle("HATA", f"Gemini yanit veremedi: {son_hata[:120]}")
     return "yedek", "Su an baglantida kisa bir gecikme var, tekrar sorabilir misin?"
 
 
@@ -180,16 +198,13 @@ async def ana_sayfa():
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sentio AI | Akıllı Ev & Kapı Kontrolü</title>
+<title>Sentio AI | Akilli Ev ve Kapi Kontrolu</title>
 <style>
   :root {
     --bg: #070b14;
     --card: #0f172a;
     --card-border: #1e293b;
     --accent: #38bdf8;
-    --green: #10b981;
-    --amber: #f59e0b;
-    --red: #ef4444;
     --text: #f1f5f9;
     --muted: #94a3b8;
   }
@@ -210,7 +225,6 @@ async def ana_sayfa():
     display: flex;
     align-items: center;
     justify-content: space-between;
-    backdrop-filter: blur(10px);
   }
   .brand { display: flex; align-items: center; gap: 12px; }
   .avatar {
@@ -218,9 +232,8 @@ async def ana_sayfa():
     background: linear-gradient(135deg, #0284c7, #22d3ee);
     display: flex; align-items: center; justify-content: center;
     font-weight: 800; font-size: 18px; color: #04101d;
-    box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
   }
-  .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+  .brand h1 { margin: 0; font-size: 18px; }
   .brand span { font-size: 12px; color: var(--muted); }
   .status-box { text-align: right; }
   .badge {
@@ -228,9 +241,8 @@ async def ana_sayfa():
     padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
     background: rgba(16, 185, 129, 0.14); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3);
   }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: #10b981; box-shadow: 0 0 8px #10b981; }
-  .clock { margin-top: 5px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #10b981; }
+  .clock { margin-top: 5px; font-size: 12px; color: var(--muted); }
   .card {
     background: rgba(15, 23, 42, 0.85);
     border: 1px solid var(--card-border);
@@ -245,14 +257,11 @@ async def ana_sayfa():
   .btn {
     border: none; border-radius: 13px; padding: 13px 10px;
     font-weight: 700; font-size: 13px; cursor: pointer;
-    transition: transform 0.12s ease, opacity 0.15s ease;
     display: flex; flex-direction: column; align-items: center; gap: 5px;
   }
-  .btn:active { transform: scale(0.97); }
   .btn-zil { background: linear-gradient(135deg, #f59e0b, #d97706); color: #090d16; }
   .btn-misafir { background: linear-gradient(135deg, #38bdf8, #0284c7); color: #04101d; }
   .btn-acil { background: linear-gradient(135deg, #ef4444, #b91c1c); color: #fff; }
-
   .moods { display: flex; gap: 8px; margin-bottom: 10px; }
   .mood-btn {
     flex: 1; padding: 9px; border-radius: 11px; border: 1px solid #334155;
@@ -266,12 +275,10 @@ async def ana_sayfa():
     flex: 1; background: #090f1d; border: 1px solid #334155; color: #fff;
     border-radius: 12px; padding: 12px 14px; font-size: 14px; outline: none;
   }
-  input:focus { border-color: var(--accent); }
   .btn-send {
     background: linear-gradient(135deg, #10b981, #059669); color: #04150e;
     border: none; border-radius: 12px; padding: 0 18px; font-weight: 700; font-size: 13px; cursor: pointer;
   }
-
   .log-box {
     background: #050810; border: 1px solid #1e293b; border-radius: 12px;
     padding: 12px; height: 280px; overflow-y: auto;
@@ -280,6 +287,7 @@ async def ana_sayfa():
   .log-item { padding: 7px 0; border-bottom: 1px solid #0f172a; line-height: 1.45; }
   .log-time { color: #64748b; }
   .tag { padding: 2px 6px; border-radius: 5px; font-size: 10px; font-weight: 700; margin: 0 5px; }
+  .tag-SORU { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
   .tag-SESLI { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
   .tag-PANEL { background: rgba(16, 185, 129, 0.16); color: #34d399; }
   .tag-ZIL { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
