@@ -4,12 +4,21 @@ from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, Response
 import edge_tts
-import av
 
 try:
     from gtts import gTTS
 except Exception:
     gTTS = None
+
+try:
+    import miniaudio
+except Exception:
+    miniaudio = None
+
+try:
+    import av
+except Exception:
+    av = None
 
 try:
     from google import genai
@@ -39,6 +48,7 @@ durum_verisi = {
     "ses_var": False,
     "zil_aktif": False,
     "acil_aktif": False,
+    "tts_bilgi": "Hazir",
 }
 
 son_pcm_verisi = b""
@@ -48,54 +58,97 @@ def kayit_ekle(tur: str, detay: str):
     olay_gecmisi.insert(0, {"saat": simdiki_saat(), "tur": tur, "detay": detay})
     del olay_gecmisi[25:]
 
+def gtts_senkron_mp3(metin: str, tld_alan: str) -> bytes:
+    buf = io.BytesIO()
+    tts = gTTS(text=metin, lang="tr", tld=tld_alan)
+    tts.write_to_fp(buf)
+    return buf.getvalue()
+
 async def metni_pcm_yap(metin: str) -> bytes:
-    mp3_buf = io.BytesIO()
-    # 1. Once gTTS (Render bulut sunucularinda en kararli Turkce TTS)
-    if gTTS is not None:
-        try:
-            tts = gTTS(text=metin, lang="tr")
-            tts.write_to_fp(mp3_buf)
-        except Exception:
-            mp3_buf = io.BytesIO()
+    hatalar = []
+    mp3_veri = b""
 
-    # 2. Yedek olarak edge-tts
-    if mp3_buf.getbuffer().nbytes == 0:
-        try:
-            mp3_buf = io.BytesIO()
-            communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    mp3_buf.write(chunk["data"])
-        except Exception:
-            mp3_buf = io.BytesIO()
-
-    if mp3_buf.getbuffer().nbytes == 0:
-        return b""
-
-    mp3_buf.seek(0)
+    # 1. Yontem: edge-tts (Dogal Turkce ses)
     try:
-        pcm_buf = io.BytesIO()
-        with av.open(mp3_buf, format="mp3") as container:
-            resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
-            for frame in container.decode(audio=0):
-                for resampled in resampler.resample(frame):
-                    pcm_buf.write(resampled.to_ndarray().tobytes())
-        return pcm_buf.getvalue()
-    except Exception:
+        mp3_buf = io.BytesIO()
+        communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                mp3_buf.write(chunk["data"])
+        mp3_veri = mp3_buf.getvalue()
+    except Exception as e:
+        hatalar.append(f"edge:{type(e).__name__}")
+
+    # 2. Yontem: gTTS (com.tr ve com yedekleri)
+    if not mp3_veri and gTTS is not None:
+        for tld_alan in ("com.tr", "com"):
+            try:
+                mp3_veri = gtts_senkron_mp3(metin, tld_alan)
+                if mp3_veri:
+                    break
+            except Exception as e:
+                hatalar.append(f"gtts-{tld_alan}:{type(e).__name__}")
+
+    if not mp3_veri:
+        durum_verisi["tts_bilgi"] = "TTS Uretim Hatasi: " + ", ".join(hatalar)
         return b""
+
+    # MP3 -> 16000 Hz, Mono, 16-bit PCM donusumu
+    if miniaudio is not None:
+        try:
+            decoded = miniaudio.decode(
+                mp3_veri,
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=1,
+                sample_rate=16000,
+            )
+            pcm = bytes(decoded.samples)
+            if len(pcm) > 0:
+                durum_verisi["tts_bilgi"] = f"OK ({len(pcm)} bayt)"
+                return pcm
+        except Exception as e:
+            hatalar.append(f"miniaudio:{type(e).__name__}")
+
+    if av is not None:
+        try:
+            pcm_buf = io.BytesIO()
+            with av.open(io.BytesIO(mp3_veri), format="mp3") as container:
+                resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+                for frame in container.decode(audio=0):
+                    for resampled in resampler.resample(frame):
+                        pcm_buf.write(resampled.to_ndarray().tobytes())
+            pcm = pcm_buf.getvalue()
+            if len(pcm) > 0:
+                durum_verisi["tts_bilgi"] = f"OK-AV ({len(pcm)} bayt)"
+                return pcm
+        except Exception as e:
+            hatalar.append(f"av:{type(e).__name__}")
+
+    durum_verisi["tts_bilgi"] = "PCM Cozme Hatasi: " + ", ".join(hatalar)
+    return b""
 
 SENTIO_ROL = (
-    "Sen Sentio adinda sevimli, zeki, esprili ve sicakkanli bir masaustu arkadas robotu ve ev koruyucususun. "
-    "Kullaniciya samimi, kisa ve dogal Turkce yanit ver (en fazla 2 cumle). "
+    "Sen Sentio adinda sevimli, zeki ve sicakkanli bir masaustu arkadas robotu ve ev koruyucususun. "
+    "Kullaniciya samimi, kisa ve dogal Turkce yanit ver (en fazla 2 kisa cumle). "
     "Emoji kullanma cunku yanitin hoparlorden sesli okunacak."
 )
 
 AKTIF_MODELLER = (
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
     "gemini-flash-latest",
+    "gemini-3.5-flash-lite",
 )
+
+def hizli_ayar():
+    if types is None:
+        return None
+    try:
+        return types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            max_output_tokens=140,
+        )
+    except Exception:
+        return None
 
 def gemini_metin_yanit(soru: str) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -110,13 +163,14 @@ def gemini_metin_yanit(soru: str) -> str:
             yanit = client.models.generate_content(
                 model=model_adi,
                 contents=f"{SENTIO_ROL}\nKullanici mesaji: {soru}",
+                config=hizli_ayar(),
             )
             if yanit and yanit.text:
                 return yanit.text.strip()
         except Exception as e:
             son_hata = str(e)
             continue
-    return f"AI hatasi: {son_hata[:90]}"
+    return f"AI hatasi: {son_hata[:80]}"
 
 def gemini_ses_yanit(wav_bayt: bytes) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -132,16 +186,17 @@ def gemini_ses_yanit(wav_bayt: bytes) -> str:
             yanit = client.models.generate_content(
                 model=model_adi,
                 contents=[
-                    f"{SENTIO_ROL} Kullanicinin ses kaydini dinle ve dogrudan cevap ver. Ses anlasilmiyorsa nazikce tekrar etmesini iste.",
+                    f"{SENTIO_ROL} Kullanicinin ses kaydini dinle ve dogrudan cevap ver.",
                     ses_parcasi,
                 ],
+                config=hizli_ayar(),
             )
             if yanit and yanit.text:
                 return yanit.text.strip()
         except Exception as e:
             son_hata = str(e)
             continue
-    return f"Sesli AI hatasi: {son_hata[:90]}"
+    return f"Sesli AI hatasi: {son_hata[:80]}"
 
 @app.get("/")
 def ana_sayfa():
@@ -150,7 +205,9 @@ def ana_sayfa():
         "durum": "aktif",
         "robot": "Sentio",
         "gemini_hazir": api_hazir,
+        "miniaudio_hazir": miniaudio is not None,
         "gtts_hazir": gTTS is not None,
+        "tts_bilgi": durum_verisi["tts_bilgi"],
     }
 
 @app.get("/durum")
@@ -222,16 +279,22 @@ async def ifade_degistir(mod: str = Form(...), soz: str = Form("")):
 
 @app.get("/ses-pcm")
 def ses_pcm_getir():
-    return Response(content=son_pcm_verisi, media_type="application/octet-stream")
+    return Response(
+        content=son_pcm_verisi,
+        media_type="application/octet-stream",
+        headers={"Content-Length": str(len(son_pcm_verisi))},
+    )
 
 @app.post("/sesli-sor")
 async def sesli_sor(request: Request):
+    global son_pcm_verisi
     wav_veri = await request.body()
     if not wav_veri or len(wav_veri) < 100:
-        return Response(content=b"", media_type="application/octet-stream")
+        return Response(content=b"", media_type="application/octet-stream", headers={"Content-Length": "0"})
 
     cevap = gemini_ses_yanit(wav_veri)
     pcm = await metni_pcm_yap(cevap)
+    son_pcm_verisi = pcm
 
     durum_verisi["saat"] = simdiki_saat()
     durum_verisi["tur"] = "SESLI"
@@ -239,8 +302,12 @@ async def sesli_sor(request: Request):
     durum_verisi["metin"] = tft_metin_temizle(cevap)[:90]
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = False
-    kayit_ekle("SESLI", f"Sentio: {cevap}")
-    return Response(content=pcm, media_type="application/octet-stream")
+    kayit_ekle("SESLI", f"Sentio: {cevap} [{durum_verisi['tts_bilgi']}]")
+    return Response(
+        content=pcm,
+        media_type="application/octet-stream",
+        headers={"Content-Length": str(len(pcm))},
+    )
 
 @app.post("/anons")
 async def anons_gonder(mesaj: str = Form(...)):
@@ -260,8 +327,8 @@ async def anons_gonder(mesaj: str = Form(...)):
     durum_verisi["ses_var"] = len(pcm) > 0
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = False
-    kayit_ekle("SESLEN", temiz_mesaj)
-    return {"ok": True, "mesaj": temiz_mesaj, "ses": len(pcm) > 0, "bayt": len(pcm)}
+    kayit_ekle("SESLEN", f"{temiz_mesaj} [{durum_verisi['tts_bilgi']}]")
+    return {"ok": True, "mesaj": temiz_mesaj, "ses": len(pcm) > 0, "bayt": len(pcm), "bilgi": durum_verisi["tts_bilgi"]}
 
 @app.post("/metin-sor")
 async def metin_sor(soru: str = Form(...)):
@@ -282,8 +349,8 @@ async def metin_sor(soru: str = Form(...)):
     durum_verisi["ses_var"] = len(pcm) > 0
     durum_verisi["zil_aktif"] = False
     durum_verisi["acil_aktif"] = False
-    kayit_ekle("AI", f"{temiz_soru} -> {cevap}")
-    return {"ok": True, "cevap": cevap, "ses": len(pcm) > 0, "bayt": len(pcm)}
+    kayit_ekle("AI", f"{temiz_soru} -> {cevap} [{durum_verisi['tts_bilgi']}]")
+    return {"ok": True, "cevap": cevap, "ses": len(pcm) > 0, "bayt": len(pcm), "bilgi": durum_verisi["tts_bilgi"]}
 
 HTML_PANEL = """<!DOCTYPE html>
 <html lang="tr">
@@ -394,7 +461,7 @@ HTML_PANEL = """<!DOCTYPE html>
       const t = document.getElementById('toast');
       t.textContent = metin;
       t.style.display = 'block';
-      setTimeout(() => { t.style.display = 'none'; }, 3500);
+      setTimeout(() => { t.style.display = 'none'; }, 4000);
     }
 
     async function durumYenile() {
@@ -463,7 +530,7 @@ HTML_PANEL = """<!DOCTYPE html>
         const res = await fetch('/anons', { method: 'POST', body: fd });
         const data = await res.json();
         if (data.ok) {
-          bildirimGoster((data.ses ? '🔊 Sentio Seslendirdi (' + data.bayt + ' bayt): ' : '📺 Sadece Yazı: ') + mesaj);
+          bildirimGoster((data.ses ? '🔊 Ses Hazır (' + data.bilgi + '): ' : '⚠️ ' + data.bilgi + ' -> ') + mesaj);
           if (formEl) formEl.reset();
           durumYenile();
         }
@@ -483,7 +550,7 @@ HTML_PANEL = """<!DOCTYPE html>
         const res = await fetch('/metin-sor', { method: 'POST', body: fd });
         const data = await res.json();
         if (data.ok) {
-          bildirimGoster((data.ses ? '🔊 Sentio Yanıtladı: ' : '📺 Sentio Yazdı: ') + data.cevap);
+          bildirimGoster((data.ses ? '🔊 Ses Hazır (' + data.bilgi + '): ' : '⚠️ ' + data.bilgi + ' -> ') + data.cevap);
           formEl.reset();
           durumYenile();
         }
