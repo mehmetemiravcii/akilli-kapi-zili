@@ -26,10 +26,13 @@ from google.genai import types
 GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
+TR_TZ = timezone(timedelta(hours=3))
 SES_ORNEK_HIZI = 16000
 HEDEF_RMS = 6500.0          # konusma ses seviyesi (yuksek ama temiz)
 LIMITER_SEVIYE = 30000.0    # yumusak limiter tavani
 VARSAYILAN_SEHIR = ("Gaziantep", 37.0662, 37.3833)
+MODEL_DENEME_SAYISI = 5     # bir istekte en fazla kac model denenir
+MODEL_ZAMAN_BUTCESI = 45.0  # saniye (ESP zaman asimindan kisa olmali)
 
 YASAKLI_MODEL_KELIMELERI = (
     "embedding", "imagen", "veo", "aqa", "tts", "image", "live", "audio",
@@ -38,8 +41,6 @@ YASAKLI_MODEL_KELIMELERI = (
 YEDEK_MODELLER = [
     "gemini-flash-lite-latest",
     "gemini-flash-latest",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
 ]
 
 GUNLER = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
@@ -57,6 +58,19 @@ HAVA_KODLARI = {
     80: "hafif sağanaklı", 81: "sağanaklı", 82: "şiddetli sağanaklı",
     85: "hafif kar sağanaklı", 86: "yoğun kar sağanaklı",
     95: "gök gürültülü fırtınalı", 96: "dolulu fırtınalı", 99: "şiddetli dolulu fırtınalı",
+}
+
+# Sik sorulan sehirler: geocoding istegi atmadan dogrudan koordinat
+BILINEN_SEHIRLER = {
+    "Gaziantep": (37.0662, 37.3833), "İstanbul": (41.0082, 28.9784), "Ankara": (39.9334, 32.8597),
+    "İzmir": (38.4237, 27.1428), "Bursa": (40.1885, 29.0610), "Antalya": (36.8969, 30.7133),
+    "Adana": (37.0000, 35.3213), "Konya": (37.8746, 32.4932), "Kayseri": (38.7312, 35.4787),
+    "Şanlıurfa": (37.1591, 38.7969), "Diyarbakır": (37.9144, 40.2306), "Mersin": (36.8121, 34.6415),
+    "Hatay": (36.4018, 36.3498), "Kahramanmaraş": (37.5858, 36.9371), "Malatya": (38.3552, 38.3095),
+    "Trabzon": (41.0027, 39.7168), "Samsun": (41.2867, 36.3300), "Eskişehir": (39.7767, 30.5206),
+    "Erzurum": (39.9055, 41.2658), "Adıyaman": (37.7648, 38.2786), "Kilis": (36.7184, 37.1212),
+    "Osmaniye": (37.0746, 36.2478), "Muğla": (37.2153, 28.3636), "Denizli": (37.7765, 29.0864),
+    "Batman": (37.8812, 41.1351), "Mardin": (37.3212, 40.7245), "Bodrum": (37.0344, 27.4305),
 }
 
 # ==================== DURUM ====================
@@ -77,12 +91,14 @@ sohbet_gecmisi = []
 aktif_modeller_cache = []
 cache_zamani = 0.0
 model_bekleme = {}              # model adi -> kota cooldown bitis zamani
+olu_modeller = set()            # 404 veren (kapanmis) modeller, kalici atlanir
+hava_cache = {}                 # sehir -> (zaman, ozet metni)
 son_hata_turu = ""
 
 
 # ==================== YARDIMCILAR ====================
 def tr_simdi() -> datetime:
-    return datetime.now(timezone(timedelta(hours=3)))
+    return datetime.now(TR_TZ)
 
 
 def tr_saat() -> str:
@@ -109,10 +125,15 @@ def ascii_ekran(metin: str) -> str:
     return str(metin).translate(cevrim).encode("ascii", "ignore").decode("ascii")
 
 
+def kucuk_ascii(metin: str) -> str:
+    return ascii_ekran(metin).lower()
+
+
 def metin_temizle(metin: str, stt: bool = False) -> str:
     if not metin:
         return ""
     t = unicodedata.normalize("NFKC", str(metin))
+    t = t.replace("’", "'").replace("‘", "'").replace("´", "'").replace("`", "'")
     t = re.sub(r"https?://\S+|www\.\S+", " ", t)
     t = re.sub(r"\[[^\]]*\]|\{[^}]*\}|<[^>]*>", " ", t)
     if stt:
@@ -125,7 +146,7 @@ def metin_temizle(metin: str, stt: bool = False) -> str:
     t = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", r"yüzde \1", t)
     t = re.sub(r"\bkm\s*/\s*(?:sa|h|s)\b", " kilometre", t, flags=re.I)
     t = re.sub(r"(?<![\w])-(\d)", r"eksi \1", t)
-    t = re.sub(r"[*_#`~>|\\^=+/()]", " ", t)
+    t = re.sub(r"[*_#~>|\\^=+/()]", " ", t)
     t = re.sub(r"[^\w\s.,!?:;'\"\-]", " ", t)               # emoji ve ozel karakterler
     t = t.replace("_", " ")
     t = re.sub(r"([.!?]){2,}", r"\1", t)
@@ -198,6 +219,8 @@ def modelleri_listele() -> list:
                     continue
                 if any(k in low for k in YASAKLI_MODEL_KELIMELERI):
                     continue
+                if ad in olu_modeller:
+                    continue
                 eylemler = getattr(m, "supported_actions", None)
                 if eylemler and "generateContent" not in eylemler:
                     continue
@@ -207,7 +230,7 @@ def modelleri_listele() -> list:
 
     sirali = sorted(set(bulunan), key=model_anahtari)
     if not sirali:
-        sirali = list(YEDEK_MODELLER)
+        sirali = [m for m in YEDEK_MODELLER if m not in olu_modeller] or list(YEDEK_MODELLER)
 
     aktif_modeller_cache = sirali[:8]
     cache_zamani = simdi
@@ -225,11 +248,17 @@ def model_cagir(contents, sistem=None, arama=False, max_token=700,
         log_ekle("HATA", "GEMINI_API_KEY tanimli degil")
         return "", ""
 
-    modeller = modelleri_listele()
-    simdi = time.monotonic()
-    sira = [m for m in modeller if model_bekleme.get(m, 0) <= simdi] or list(modeller)
+    baslangic = time.monotonic()
+    modeller = [m for m in modelleri_listele() if m not in olu_modeller]
+    sira = [m for m in modeller if model_bekleme.get(m, 0) <= baslangic]
+    if not sira:
+        # hepsi dinleniyorsa en erken bitecek olani dene
+        sira = sorted(modeller, key=lambda m: model_bekleme.get(m, 0))[:2]
 
-    for model_adi in sira:
+    for model_adi in sira[:MODEL_DENEME_SAYISI]:
+        if time.monotonic() - baslangic > MODEL_ZAMAN_BUTCESI:
+            log_ekle("HATA", "Model zaman butcesi doldu")
+            break
         low = model_adi.lower()
         dusunme_kapali = ("2.5" in low and "flash" in low)
         for deneme in range(2):
@@ -265,16 +294,14 @@ def model_cagir(contents, sistem=None, arama=False, max_token=700,
                 hata = str(e)
                 if "429" in hata or "RESOURCE_EXHAUSTED" in hata:
                     son_hata_turu = "kota"
-                    if deneme == 0:
-                        time.sleep(1.5)
-                        continue
-                    model_bekleme[model_adi] = time.monotonic() + 90
+                    model_bekleme[model_adi] = time.monotonic() + 75
                     log_ekle("HATA", f"Kota ({model_adi}): limit doldu, diger modele geciliyor")
                     break
                 if "404" in hata or "NOT_FOUND" in hata:
-                    log_ekle("HATA", f"Model kapali ({model_adi}), listeden cikariliyor")
+                    olu_modeller.add(model_adi)
                     if model_adi in aktif_modeller_cache:
                         aktif_modeller_cache.remove(model_adi)
+                    log_ekle("HATA", f"Model kapali ({model_adi}), kalici olarak atlaniyor")
                     break
                 if "API key" in hata or "API_KEY" in hata or "PERMISSION_DENIED" in hata or "403" in hata:
                     son_hata_turu = "anahtar"
@@ -293,30 +320,51 @@ def model_cagir(contents, sistem=None, arama=False, max_token=700,
     return "", ""
 
 
-# ==================== HAVA DURUMU (Open-Meteo) ====================
+# ==================== HAVA DURUMU (Open-Meteo -> MET Norway yedek) ====================
 HAVA_REGEX = re.compile(
-    r"\b(hava|sıcaklık|sicaklik|derece|yağmur|yagmur|yağış|yagis|rüzgar|ruzgar|"
-    r"şemsiye|semsiye|nem|mont)",
+    r"(hava|sıcaklık|sicaklik|derece|yağmur|yagmur|yağış|yagis|rüzgar|ruzgar|"
+    r"şemsiye|semsiye|nem|mont|soğuk|soguk|sıcak|sicak)",
+)
+GUNCEL_REGEX = re.compile(
+    r"(haber|son dakika|güncel|guncel|dolar|euro|sterlin|altın|altin|borsa|bitcoin|"
+    r"maç|mac |skor|puan durumu|seçim|secim|fiyat|kaç lira|kac lira|deprem|bugün ne oldu|"
+    r"kim kazandı|kim kazandi)",
 )
 SEHIR_YOK_SOZLER = {
     "hava", "bugün", "bugun", "yarın", "yarin", "şu", "bu", "bana", "sentio", "acaba",
     "kaç", "kac", "dışarıda", "disarida", "şimdi", "simdi", "nasıl", "nasil", "bugünkü",
-    "yarınki", "peki", "merhaba", "selam", "ben", "sen", "evet", "hayır",
+    "yarınki", "peki", "merhaba", "selam", "ben", "sen", "evet", "hayır", "ilerleyen",
 }
 
 
 def http_json(url: str, timeout: int = 6):
-    istek = urllib.request.Request(url, headers={"User-Agent": "SentioAI/1.0"})
+    istek = urllib.request.Request(
+        url, headers={"User-Agent": "SentioAI/1.0 (akilli-kapi-zili.onrender.com)"}
+    )
     with urllib.request.urlopen(istek, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
+def kucuk_tr(metin: str) -> str:
+    return metin.replace("İ", "i").replace("I", "ı").lower()
+
+
 def hava_sorusu_mu(soru: str) -> bool:
-    kucuk = soru.replace("İ", "i").replace("I", "ı").lower()
-    return bool(HAVA_REGEX.search(kucuk))
+    return bool(HAVA_REGEX.search(kucuk_tr(soru)))
+
+
+def guncel_bilgi_sorusu_mu(soru: str) -> bool:
+    return bool(GUNCEL_REGEX.search(kucuk_tr(soru)))
 
 
 def sehir_bul(soru: str) -> tuple:
+    # 1) bilinen sehirler (internet istegi yok)
+    duz = kucuk_ascii(soru)
+    for ad, (lat, lon) in BILINEN_SEHIRLER.items():
+        if re.search(r"(?<![a-z])" + re.escape(kucuk_ascii(ad)), duz):
+            return ad, lat, lon
+
+    # 2) buyuk harfle baslayan kelimeleri geocoding ile dene
     adaylar = []
     for k in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]+", soru):
         if len(k) < 3 or not k[0].isupper():
@@ -328,57 +376,156 @@ def sehir_bul(soru: str) -> tuple:
             if len(a) >= 3 and a not in adaylar:
                 adaylar.append(a)
 
-    for aday in adaylar[:4]:
+    for aday in adaylar[:3]:
         try:
             url = ("https://geocoding-api.open-meteo.com/v1/search?count=3&language=tr&format=json&name="
                    + urllib.parse.quote(aday))
             veri = http_json(url, 5)
             for s in (veri.get("results") or []):
-                ad_a = ascii_ekran(aday).lower()[:4]
-                ad_s = ascii_ekran(s.get("name", "")).lower()[:4]
-                if ad_a == ad_s:
+                if kucuk_ascii(aday)[:4] == kucuk_ascii(s.get("name", ""))[:4]:
                     return s["name"], float(s["latitude"]), float(s["longitude"])
         except Exception:
             continue
     return VARSAYILAN_SEHIR
 
 
+def open_meteo_getir(lat: float, lon: float) -> dict:
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lon}"
+        "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+        "&timezone=auto&forecast_days=3&wind_speed_unit=kmh"
+    )
+    v = http_json(url, 7)
+    c = v["current"]
+    d = v["daily"]
+    gunler = []
+    for i in range(3):
+        p = (d.get("precipitation_probability_max") or [None] * 3)[i]
+        gunler.append({
+            "durum": HAVA_KODLARI.get(int(d["weather_code"][i]), "değişken"),
+            "en_yuksek": round(d["temperature_2m_max"][i]),
+            "en_dusuk": round(d["temperature_2m_min"][i]),
+            "yagis": int(p) if p is not None else None,
+        })
+    return {
+        "kaynak": "Open-Meteo",
+        "simdi": round(c["temperature_2m"]),
+        "hissedilen": round(c["apparent_temperature"]),
+        "durum": HAVA_KODLARI.get(int(c["weather_code"]), "değişken"),
+        "nem": round(c["relative_humidity_2m"]),
+        "ruzgar": round(c["wind_speed_10m"]),
+        "gunler": gunler,
+    }
+
+
+def sembol_yazi(kod: str) -> str:
+    k = (kod or "").split("_")[0]
+    agirlik = "hafif " if k.startswith("light") else ("şiddetli " if k.startswith("heavy") else "")
+    if "thunder" in k:
+        return "gök gürültülü"
+    if "sleet" in k:
+        return "karla karışık yağmurlu"
+    if "snow" in k:
+        return agirlik + "karlı"
+    if "rain" in k or "showers" in k:
+        return agirlik + "yağmurlu"
+    if k == "clearsky":
+        return "açık"
+    if k == "fair":
+        return "az bulutlu"
+    if k == "partlycloudy":
+        return "parçalı bulutlu"
+    if k == "cloudy":
+        return "kapalı"
+    if k == "fog":
+        return "sisli"
+    return "değişken"
+
+
+def met_no_getir(lat: float, lon: float) -> dict:
+    url = f"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat:.4f}&lon={lon:.4f}"
+    v = http_json(url, 9)
+    ts = v["properties"]["timeseries"]
+    ilk = ts[0]["data"]
+    det = ilk["instant"]["details"]
+    sembol = ((ilk.get("next_1_hours") or ilk.get("next_6_hours") or {})
+              .get("summary", {}).get("symbol_code", ""))
+
+    gunluk = {}
+    for e in ts:
+        t = datetime.fromisoformat(e["time"].replace("Z", "+00:00")).astimezone(TR_TZ)
+        g = gunluk.setdefault(t.date(), {"t": [], "sembol": "", "fark": 99})
+        g["t"].append(e["data"]["instant"]["details"]["air_temperature"])
+        blok = e["data"].get("next_6_hours") or e["data"].get("next_1_hours")
+        if blok and abs(t.hour - 12) < g["fark"]:
+            g["fark"] = abs(t.hour - 12)
+            g["sembol"] = blok.get("summary", {}).get("symbol_code", "")
+
+    gunler = []
+    for tarih in sorted(gunluk.keys())[:3]:
+        g = gunluk[tarih]
+        gunler.append({
+            "durum": sembol_yazi(g["sembol"]),
+            "en_yuksek": round(max(g["t"])),
+            "en_dusuk": round(min(g["t"])),
+            "yagis": None,
+        })
+    while len(gunler) < 3:
+        gunler.append(gunler[-1])
+
+    sicaklik = det["air_temperature"]
+    ruzgar_ms = det.get("wind_speed", 0.0)
+    return {
+        "kaynak": "MET Norway",
+        "simdi": round(sicaklik),
+        "hissedilen": round(sicaklik),
+        "durum": sembol_yazi(sembol),
+        "nem": round(det.get("relative_humidity", 0)),
+        "ruzgar": round(ruzgar_ms * 3.6),
+        "gunler": gunler,
+    }
+
+
+def hava_metni_yaz(isim: str, h: dict) -> str:
+    def gun(i, etiket):
+        g = h["gunler"][i]
+        yagis = f", yağış ihtimali yüzde {g['yagis']}" if g["yagis"] is not None else ""
+        return (f"{etiket}: {g['durum']}, en yüksek {g['en_yuksek']} derece, "
+                f"en düşük {g['en_dusuk']} derece{yagis}.")
+
+    return (
+        f"{isim} için canlı hava verisi ({h['kaynak']}, saat {tr_saat()}): "
+        f"şu an {h['simdi']} derece, hissedilen {h['hissedilen']} derece, "
+        f"{h['durum']}, nem yüzde {h['nem']}, rüzgar saatte {h['ruzgar']} kilometre. "
+        + gun(0, "Bugün") + " " + gun(1, "Yarın") + " " + gun(2, "Öbür gün")
+    )
+
+
 def hava_ozeti(soru: str) -> str:
     try:
         isim, lat, lon = sehir_bul(soru)
-        url = (
-            "https://api.open-meteo.com/v1/forecast"
-            f"?latitude={lat}&longitude={lon}"
-            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
-            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-            "&timezone=auto&forecast_days=3&wind_speed_unit=kmh"
-        )
-        v = http_json(url, 7)
-        c = v["current"]
-        d = v["daily"]
-
-        def durum_yazi(kod):
-            return HAVA_KODLARI.get(int(kod), "değişken")
-
-        def gun(i, etiket):
-            p = d.get("precipitation_probability_max", [None] * 3)[i]
-            yagis = f", yağış ihtimali yüzde {int(p)}" if p is not None else ""
-            return (f"{etiket}: {durum_yazi(d['weather_code'][i])}, en yüksek "
-                    f"{round(d['temperature_2m_max'][i])} derece, en düşük "
-                    f"{round(d['temperature_2m_min'][i])} derece{yagis}.")
-
-        ozet = (
-            f"{isim} için canlı hava verisi (Open-Meteo, saat {tr_saat()}): "
-            f"şu an {round(c['temperature_2m'])} derece, hissedilen {round(c['apparent_temperature'])} derece, "
-            f"{durum_yazi(c['weather_code'])}, nem yüzde {round(c['relative_humidity_2m'])}, "
-            f"rüzgar saatte {round(c['wind_speed_10m'])} kilometre. "
-            + gun(0, "Bugün") + " " + gun(1, "Yarın") + " " + gun(2, "Öbür gün")
-        )
-        log_ekle("PANEL", f"Hava verisi alindi: {ascii_ekran(isim)}")
-        return ozet
     except Exception as e:
-        log_ekle("HATA", f"Hava verisi alinamadi: {str(e)[:100]}")
-        return ""
+        log_ekle("HATA", f"Sehir bulunamadi: {str(e)[:80]}")
+        isim, lat, lon = VARSAYILAN_SEHIR
+
+    simdi = time.monotonic()
+    onbellek = hava_cache.get(isim)
+    if onbellek and simdi - onbellek[0] < 600:
+        log_ekle("PANEL", f"Hava verisi onbellekten: {ascii_ekran(isim)}")
+        return onbellek[1]
+
+    for saglayici in (open_meteo_getir, met_no_getir):
+        try:
+            h = saglayici(lat, lon)
+            ozet = hava_metni_yaz(isim, h)
+            hava_cache[isim] = (simdi, ozet)
+            log_ekle("PANEL", f"Hava verisi alindi: {ascii_ekran(isim)} ({h['kaynak']})")
+            return ozet
+        except Exception as e:
+            log_ekle("HATA", f"Hava kaynagi {saglayici.__name__}: {str(e)[:90]}")
+    return ""
 
 
 # ==================== SES URETIMI (TTS -> 16 kHz mono PCM) ====================
@@ -584,12 +731,15 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
     )
     if hava:
         sistem += (" Aşağıdaki canlı hava verisi gerçektir. Hava sorusunu yalnızca bu veriye dayanarak "
-                   "cevapla, kendi tahminini ekleme. VERI: " + hava)
+                   "cevapla, kendi tahminini ekleme. Kullanıcı ilerleyen günleri sorarsa bugün, yarın ve "
+                   "öbür gün bilgisini ver. VERI: " + hava)
     elif hava_mi:
-        sistem += " Hava verisi alınamadı; Google Search ile bul, bulamazsan bulamadığını açıkça söyle."
+        sistem += (" Hava verisi alınamadı. Tahmin yürütme, hava durumuna şu an ulaşamadığını "
+                   "kısaca söyle ve biraz sonra tekrar sormasını öner.")
     sistem += gecmis
 
-    arama = not hava
+    # Google Search ayri kota kullanir: sadece gercekten guncel bilgi gereken sorularda ac
+    arama = (not hava_mi) and guncel_bilgi_sorusu_mu(soru)
     model_adi, cevap = model_cagir(soru, sistem=sistem, arama=arama, max_token=500, sicaklik=0.5)
     if not cevap and arama:
         model_adi, cevap = model_cagir(soru, sistem=sistem, arama=False, max_token=500, sicaklik=0.5)
