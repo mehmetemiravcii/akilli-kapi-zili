@@ -4,3 +4,4 @@ requests
 gTTS
 av
 google-genai
+tavily-python
