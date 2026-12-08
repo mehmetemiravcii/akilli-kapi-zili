@@ -1,7 +1,7 @@
 import os
+import re
 import io
 import wave
-import struct
 import asyncio
 import subprocess
 from datetime import datetime, timezone, timedelta
@@ -13,7 +13,6 @@ from google.genai import types
 
 app = FastAPI(title="Sentio AI - Akilli Kapi Zili")
 
-# Render Environment Variables uzerinden GEMINI_API_KEY okunur
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else genai.Client()
 
@@ -41,11 +40,11 @@ def tr_saat() -> str:
 
 
 def log_ekle(tur: str, mesaj: str):
-    kayit = f"[{tr_saat()}] {tur} {mesaj}"
+    kayit = {"saat": tr_saat(), "tur": tur, "mesaj": mesaj}
     loglar.insert(0, kayit)
-    if len(loglar) > 30:
+    if len(loglar) > 35:
         loglar.pop()
-    print(kayit, flush=True)
+    print(f"[{kayit['saat']}] {tur}: {mesaj}", flush=True)
 
 
 def wav_standartlastir(ham_veri: bytes) -> bytes:
@@ -60,11 +59,17 @@ def wav_standartlastir(ham_veri: bytes) -> bytes:
     return tampon.getvalue()
 
 
+def metin_temizle(metin: str) -> str:
+    temiz = re.sub(r"[^\w\s.,!?çğıöşüÇĞİÖŞÜ'\"-]", "", metin)
+    return re.sub(r"\s+", " ", temiz).strip()
+
+
 async def metni_pcm_yap(metin: str) -> bytes:
-    if not metin.strip():
+    temiz_metin = metin_temizle(metin)
+    if not temiz_metin:
         return b""
 
-    communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural", rate="+4%")
+    communicate = edge_tts.Communicate(temiz_metin, "tr-TR-AhmetNeural", rate="+0%")
     mp3_tampon = io.BytesIO()
     async for parca in communicate.stream():
         if parca["type"] == "audio":
@@ -74,7 +79,6 @@ async def metni_pcm_yap(metin: str) -> bytes:
     if not mp3_bayt:
         return b""
 
-    # Oncelikle PyAV (av) ile 16kHz 16-bit mono PCM donusumu dene
     try:
         import av
 
@@ -90,7 +94,6 @@ async def metni_pcm_yap(metin: str) -> bytes:
     except Exception:
         pass
 
-    # Yedek olarak ffmpeg ile 16kHz 16-bit mono PCM donusumu
     proc = subprocess.run(
         [
             "ffmpeg",
@@ -127,10 +130,10 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
         try:
             ayar_param = {
                 "system_instruction": sistem_komutu,
-                "max_output_tokens": 350,
+                "max_output_tokens": 800,
                 "temperature": 0.7,
             }
-            if "2.5" in model_adi or "3." in model_adi:
+            if "2.5" in model_adi:
                 ayar_param["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
 
             yanit = client.models.generate_content(
@@ -141,7 +144,7 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
                 ],
                 config=types.GenerateContentConfig(**ayar_param),
             )
-            metin = (yanit.text or "").strip().replace("*", "").replace("#", "")
+            metin = metin_temizle(yanit.text or "")
             if metin:
                 return model_adi, metin
         except Exception as e:
@@ -153,63 +156,228 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple[str, str]:
 
 
 @app.get("/", response_class=HTMLResponse)
+@app.get("/panel", response_class=HTMLResponse)
 async def ana_sayfa():
     return """<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sentio AI Kontrol Paneli</title>
+<title>Sentio AI | Akıllı Ev & Kapı Kontrolü</title>
 <style>
-  body { background:#0b0f19; color:#e2e8f0; font-family:system-ui,sans-serif; margin:0; padding:16px; }
-  .kutu { max-width:540px; margin:auto; background:#111827; border:1px solid #1f2937; border-radius:14px; padding:18px; }
-  h2 { margin:0 0 14px; color:#38bdf8; font-size:20px; }
-  .satir { display:flex; gap:10px; margin-bottom:12px; }
-  button { flex:1; padding:12px; border:none; border-radius:10px; font-weight:600; cursor:pointer; font-size:14px; }
-  .zil { background:#f59e0b; color:#000; }
-  .acil { background:#ef4444; color:#fff; }
-  .gonder { background:#10b981; color:#000; }
-  input, select { width:100%; box-sizing:border-box; padding:11px; border-radius:10px; border:1px solid #374151; background:#1f2937; color:#fff; margin-bottom:10px; }
-  .loglar { background:#060911; border:1px solid #1f2937; border-radius:10px; padding:12px; height:260px; overflow-y:auto; font-family:monospace; font-size:12px; color:#34d399; }
-  .log-satir { margin-bottom:6px; border-bottom:1px solid #111827; padding-bottom:4px; }
+  :root {
+    --bg: #070b14;
+    --card: #0f172a;
+    --card-border: #1e293b;
+    --accent: #38bdf8;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 18px 14px 40px;
+    background: radial-gradient(circle at top, #0f1d36 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 600px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .header {
+    background: rgba(15, 23, 42, 0.88);
+    border: 1px solid var(--card-border);
+    border-radius: 18px;
+    padding: 16px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    backdrop-filter: blur(10px);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .avatar {
+    width: 44px; height: 44px; border-radius: 13px;
+    background: linear-gradient(135deg, #0284c7, #22d3ee);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 18px; color: #04101d;
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
+  }
+  .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+  .brand span { font-size: 12px; color: var(--muted); }
+  .status-box { text-align: right; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    background: rgba(16, 185, 129, 0.14); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #10b981; box-shadow: 0 0 8px #10b981; }
+  .clock { margin-top: 5px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .card {
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid var(--card-border);
+    border-radius: 18px;
+    padding: 16px;
+  }
+  .card-title {
+    font-size: 12px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.8px; color: var(--muted); margin: 0 0 12px;
+  }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .btn {
+    border: none; border-radius: 13px; padding: 13px 10px;
+    font-weight: 700; font-size: 13px; cursor: pointer;
+    transition: transform 0.12s ease, opacity 0.15s ease;
+    display: flex; flex-direction: column; align-items: center; gap: 5px;
+  }
+  .btn:active { transform: scale(0.97); }
+  .btn-zil { background: linear-gradient(135deg, #f59e0b, #d97706); color: #090d16; }
+  .btn-misafir { background: linear-gradient(135deg, #38bdf8, #0284c7); color: #04101d; }
+  .btn-acil { background: linear-gradient(135deg, #ef4444, #b91c1c); color: #fff; }
+
+  .presets { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    background: #1e293b; color: #e2e8f0; border: 1px solid #334155;
+    border-radius: 999px; padding: 7px 12px; font-size: 12px; cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--accent); }
+
+  .moods { display: flex; gap: 8px; margin-bottom: 10px; }
+  .mood-btn {
+    flex: 1; padding: 9px; border-radius: 11px; border: 1px solid #334155;
+    background: #1e293b; color: var(--muted); font-weight: 600; font-size: 12px; cursor: pointer;
+  }
+  .mood-btn.active {
+    background: rgba(56, 189, 248, 0.16); border-color: var(--accent); color: var(--accent);
+  }
+  .input-row { display: flex; gap: 8px; }
+  input {
+    flex: 1; background: #090f1d; border: 1px solid #334155; color: #fff;
+    border-radius: 12px; padding: 12px 14px; font-size: 14px; outline: none;
+  }
+  input:focus { border-color: var(--accent); }
+  .btn-send {
+    background: linear-gradient(135deg, #10b981, #059669); color: #04150e;
+    border: none; border-radius: 12px; padding: 0 18px; font-weight: 700; font-size: 13px; cursor: pointer;
+  }
+
+  .log-box {
+    background: #050810; border: 1px solid #1e293b; border-radius: 12px;
+    padding: 12px; height: 260px; overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  }
+  .log-item { padding: 7px 0; border-bottom: 1px solid #0f172a; line-height: 1.45; }
+  .log-time { color: #64748b; }
+  .tag { padding: 2px 6px; border-radius: 5px; font-size: 10px; font-weight: 700; margin: 0 5px; }
+  .tag-SESLI { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
+  .tag-PANEL { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+  .tag-ZIL { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+  .tag-ACIL { background: rgba(239, 68, 68, 0.22); color: #f87171; }
+  .tag-HATA { background: rgba(239, 68, 68, 0.22); color: #f87171; }
 </style>
 </head>
 <body>
-<div class="kutu">
-  <h2>Sentio AI - Akilli Kapi Zili</h2>
-  <div class="satir">
-    <button class="zil" onclick="komut('/zil', {})">Kapi Zili Cal</button>
-    <button class="acil" onclick="komut('/acil', {})">Acil Durum Alarmi</button>
+<div class="wrap">
+  <div class="header">
+    <div class="brand">
+      <div class="avatar">S</div>
+      <div>
+        <h1>SENTIO AI</h1>
+        <span>Akıllı Kapı Zili & Ev Asistanı</span>
+      </div>
+    </div>
+    <div class="status-box">
+      <div class="badge"><span class="dot"></span><span id="durumYazi">HAZIR</span></div>
+      <div class="clock" id="saatYazi">--:--</div>
+    </div>
   </div>
-  <input id="mesaj" placeholder="Sentio'nun soyleyecegi mesaji yaz..." />
-  <select id="ifade">
-    <option value="NORMAL">Ifade: Normal</option>
-    <option value="MUTLU">Ifade: Mutlu</option>
-    <option value="UYKU">Ifade: Uyku</option>
-  </select>
-  <div class="satir">
-    <button class="gonder" onclick="mesajGonder()">Sentio Sesli Konussun</button>
+
+  <div class="card">
+    <div class="card-title">Kapı & Güvenlik Kontrolleri</div>
+    <div class="grid-3">
+      <button class="btn btn-zil" onclick="komut('/zil', {})"><span>🔔</span><span>Kapı Zili</span></button>
+      <button class="btn btn-misafir" onclick="hizliAnons('Hoş geldiniz! Sentio ev koruyucusu sizi selamlıyor.', 'MUTLU')"><span>👋</span><span>Misafir Karşıla</span></button>
+      <button class="btn btn-acil" onclick="komut('/acil', {})"><span>🚨</span><span>Acil Alarm</span></button>
+    </div>
   </div>
-  <div class="loglar" id="logKutu">Yukleniyor...</div>
+
+  <div class="card">
+    <div class="card-title">Hızlı Kapı Anonsları</div>
+    <div class="presets">
+      <button class="chip" onclick="hizliAnons('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.', 'NORMAL')">📦 Kargoyu Kapıya Bırak</button>
+      <button class="chip" onclick="hizliAnons('Hemen kapıya bakıyorum, lütfen bir saniye bekleyin.', 'MUTLU')">🚪 Hemen Geliyorum</button>
+      <button class="chip" onclick="hizliAnons('Şu an evde kimse yok, daha sonra tekrar uğrayabilirsiniz.', 'UYKU')">🌙 Evde Kimse Yok</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Sentio Sesli Anons & Robot İfadesi</div>
+    <div class="moods">
+      <button class="mood-btn active" id="m-NORMAL" onclick="ifadeSec('NORMAL')">😐 Normal</button>
+      <button class="mood-btn" id="m-MUTLU" onclick="ifadeSec('MUTLU')">😄 Mutlu</button>
+      <button class="mood-btn" id="m-UYKU" onclick="ifadeSec('UYKU')">😴 Uyku</button>
+    </div>
+    <div class="input-row">
+      <input id="mesaj" placeholder="Sentio'nun sesli söyleyeceği mesajı yaz..." onkeydown="if(event.key==='Enter') mesajGonder()" />
+      <button class="btn-send" onclick="mesajGonder()">Konuştur</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Canlı Sistem & AI Akışı</div>
+    <div class="log-box" id="logKutu">Bağlanıyor...</div>
+  </div>
 </div>
+
 <script>
+let seciliIfade = 'NORMAL';
+
+function ifadeSec(yeni) {
+  seciliIfade = yeni;
+  document.querySelectorAll('.mood-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('m-' + yeni).classList.add('active');
+}
+
 async function komut(url, veri) {
-  await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(veri) });
-  logYenile();
+  await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(veri)
+  });
+  verileriYenile();
 }
+
+function hizliAnons(metin, ifade) {
+  ifadeSec(ifade);
+  komut('/mesaj', { metin: metin, ifade: ifade, sesli: true });
+}
+
 function mesajGonder() {
-  const m = document.getElementById('mesaj').value;
-  const f = document.getElementById('ifade').value;
-  komut('/mesaj', { metin: m, ifade: f, sesli: true });
-  document.getElementById('mesaj').value = '';
+  const inp = document.getElementById('mesaj');
+  const metin = inp.value.trim();
+  if (!metin) return;
+  komut('/mesaj', { metin: metin, ifade: seciliIfade, sesli: true });
+  inp.value = '';
 }
-async function logYenile() {
-  const r = await fetch('/loglar');
-  const d = await r.json();
-  document.getElementById('logKutu').innerHTML = d.loglar.map(x => `<div class="log-satir">${x}</div>`).join('');
+
+async function verileriYenile() {
+  try {
+    const [rDurum, rLog] = await Promise.all([fetch('/durum'), fetch('/loglar')]);
+    const d = await rDurum.json();
+    const l = await rLog.json();
+
+    document.getElementById('saatYazi').textContent = d.saat;
+    document.getElementById('durumYazi').textContent = d.tur === 'HAZIR' ? d.ifade : d.tur;
+
+    document.getElementById('logKutu').innerHTML = l.loglar.map(x =>
+      `<div class="log-item"><span class="log-time">[${x.saat}]</span><span class="tag tag-${x.tur}">${x.tur}</span><span>${x.mesaj}</span></div>`
+    ).join('');
+  } catch (e) {}
 }
-setInterval(logYenile, 2000);
-logYenile();
+
+setInterval(verileriYenile, 2000);
+verileriYenile();
 </script>
 </body>
 </html>"""
@@ -257,7 +425,7 @@ async def sesli_sor(request: Request):
     durum["metin"] = cevap_metni[:60]
     durum["ses_var"] = False
 
-    log_ekle("SESLI", f"Sentio: [{model_adi}] {cevap_metni} [OK ({len(pcm_veri)} bayt)]")
+    log_ekle("SESLI", f"[{model_adi}] {cevap_metni}")
 
     return Response(
         content=pcm_veri,
