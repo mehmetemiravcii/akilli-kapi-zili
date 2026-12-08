@@ -5,3 +5,7 @@ gTTS
 av
 google-genai
 tavily-python
+edge-tts
+pydantic
+python-multipart
+aiohttp
