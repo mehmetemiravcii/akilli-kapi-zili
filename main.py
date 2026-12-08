@@ -1,610 +1,904 @@
-import io
-import os
-import wave
-from datetime import datetime, timedelta, timezone
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, Response
-import edge_tts
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <math.h>
+#include <esp_system.h>
+#include <esp_wifi.h>
 
-try:
-    from gtts import gTTS
-except Exception:
-    gTTS = None
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  #include <ESP_I2S.h>
+  I2SClass i2sIn;   // ILK sirada -> PDM destekli I2S0 kanalini alir
+  I2SClass i2sOut;  // IKINCI sirada -> I2S1 kanalini alir
+#else
+  #include <driver/i2s.h>
+#endif
 
-try:
-    import miniaudio
-except Exception:
-    miniaudio = None
+// ==================== AYARLAR ====================
+const char* WIFI_ADI   = "redmi note 15 pro";
+const char* WIFI_SIFRE = "Emir1903.";
+const char* SUNUCU_URL = "https://akilli-kapi-zili.onrender.com";
+// =================================================
 
-try:
-    import av
-except Exception:
-    av = None
+// ==================== PINLER =====================
+#define TFT_CS    10
+#define TFT_DC     8
+#define TFT_RST    9
+#define TFT_MOSI  11
+#define TFT_CLK   14
 
-try:
-    from google import genai
-    from google.genai import types
-except Exception:
-    genai = None
-    types = None
+#define I2S_BCLK  15
+#define I2S_LRC   16
+#define I2S_DOUT  17
 
-app = FastAPI(title="Sentio - Arkadas Robot & Ev Koruyucusu")
+#define MIC_CLK    4   // GCVD -> C
+#define MIC_DATA   5   // GCVD -> D
 
-TR_SAAT_DILIMI = timezone(timedelta(hours=3))
+#define BOOT_BTN   0   // Basili tut: Sentio ile sesli sohbet
+// =================================================
 
-def simdiki_saat() -> str:
-    return datetime.now(TR_SAAT_DILIMI).strftime("%H:%M")
+#define ORNEK_HIZI 16000
 
-def tft_metin_temizle(metin: str) -> str:
-    ceviri = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
-    return metin.translate(ceviri)
+enum SentioMod {
+  MOD_HAZIR,
+  MOD_DINLIYOR,
+  MOD_DUSUNUYOR,
+  MOD_KONUSUYOR,
+  MOD_ZIL,
+  MOD_ACIL,
+  MOD_MUTLU,
+  MOD_UYKU
+};
 
-durum_verisi = {
-    "id": 1,
-    "saat": simdiki_saat(),
-    "tur": "HAZIR",
-    "ifade": "NORMAL",
-    "baslik": "SENTIO UYANIK VE HAZIR",
-    "metin": "BOOT basili tut: Sesli sohbet",
-    "ses_var": False,
-    "zil_aktif": False,
-    "acil_aktif": False,
-    "tts_bilgi": "Hazir",
+Adafruit_ILI9341 tft = Adafruit_ILI9341(TFT_CS, TFT_DC, TFT_RST);
+
+volatile SentioMod aktifMod = MOD_HAZIR;
+volatile SentioMod temelIfade = MOD_HAZIR;
+volatile bool bootTetiklendi = false;
+volatile bool kayitAktif = false;
+
+uint8_t* volatile bekleyenWavTampon = nullptr;
+volatile size_t bekleyenWavBoyut = 0;
+
+uint8_t* volatile yanitPcmTampon = nullptr;
+volatile size_t yanitPcmBoyut = 0;
+volatile bool yanitHazir = false;
+
+volatile bool durumGuncelle = false;
+volatile SentioMod hedefMod = MOD_HAZIR;
+volatile int bekleyenSesEfekt = 0;
+String paylasilanSaat = "--:--";
+String paylasilanAltyazi = "BOOT basili tut: Konus";
+
+portMUX_TYPE veriKilidi = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t agGorevHandle = NULL;
+
+int sonIslenenMesajId = -1;
+String ekrandakiSaat = "--:--";
+String altAltyazi = "BOOT basili tut: Konus";
+
+unsigned long sonAnimasyon = 0;
+unsigned long sonGozKirpma = 0;
+unsigned long sonMikTest = 0;
+unsigned long uyariBitisZamani = 0;
+unsigned long sonWifiDeneme = 0;
+int bakisX = 0;
+int bakisY = 0;
+int animAdim = 0;
+
+void IRAM_ATTR bootKesmesi() {
+  bootTetiklendi = true;
 }
 
-son_pcm_verisi = b""
-olay_gecmisi = []
-SECILI_MODEL = None
+// ==================== I2S MIKROFON (I2S0) & HOPARLOR (I2S1) ====================
+void sesSisteminiBaslat() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  i2sIn.setPinsPdmRx(MIC_CLK, MIC_DATA);
+  i2sIn.begin(I2S_MODE_PDM_RX, ORNEK_HIZI, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
 
-def kayit_ekle(tur: str, detay: str):
-    olay_gecmisi.insert(0, {"saat": simdiki_saat(), "tur": tur, "detay": detay})
-    del olay_gecmisi[25:]
+  i2sOut.setPins(I2S_BCLK, I2S_LRC, I2S_DOUT);
+  i2sOut.begin(I2S_MODE_STD, ORNEK_HIZI, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+#else
+  i2s_config_t rx_cfg = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_PDM),
+    .sample_rate = ORNEK_HIZI,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 6,
+    .dma_buf_len = 256,
+    .use_apll = false
+  };
+  i2s_pin_config_t rx_pins = {
+    .bck_io_num = I2S_PIN_NO_CHANGE, .ws_io_num = MIC_CLK,
+    .data_out_num = I2S_PIN_NO_CHANGE, .data_in_num = MIC_DATA
+  };
+  i2s_driver_install(I2S_NUM_0, &rx_cfg, 0, NULL);
+  i2s_set_pin(I2S_NUM_0, &rx_pins);
 
-def wav_standartlastir(wav_veri: bytes) -> bytes:
-    if len(wav_veri) <= 44:
-        return b""
-    ham_pcm = wav_veri[44:]
-    if len(ham_pcm) % 2 == 1:
-        ham_pcm = ham_pcm[:-1]
-    if len(ham_pcm) < 3200:
-        return b""
-    cikti = io.BytesIO()
-    with wave.open(cikti, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(16000)
-        wf.writeframes(ham_pcm)
-    return cikti.getvalue()
+  i2s_config_t tx_cfg = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+    .sample_rate = ORNEK_HIZI,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 12,
+    .dma_buf_len = 512,
+    .use_apll = false,
+    .tx_desc_auto_clear = true
+  };
+  i2s_pin_config_t tx_pins = {
+    .bck_io_num = I2S_BCLK, .ws_io_num = I2S_LRC,
+    .data_out_num = I2S_DOUT, .data_in_num = I2S_PIN_NO_CHANGE
+  };
+  i2s_driver_install(I2S_NUM_1, &tx_cfg, 0, NULL);
+  i2s_set_pin(I2S_NUM_1, &tx_pins);
+#endif
+}
 
-def gtts_senkron_mp3(metin: str, tld_alan: str) -> bytes:
-    buf = io.BytesIO()
-    tts = gTTS(text=metin, lang="tr", tld=tld_alan)
-    tts.write_to_fp(buf)
-    return buf.getvalue()
+void sesTamponGonder(int16_t* tampon, size_t boyut) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  i2sOut.write((uint8_t*)tampon, boyut);
+#else
+  size_t yazilan;
+  i2s_write(I2S_NUM_1, tampon, boyut, &yazilan, portMAX_DELAY);
+#endif
+}
 
-async def metni_pcm_yap(metin: str) -> bytes:
-    hatalar = []
-    mp3_veri = b""
+void sessizlikGonder(int sureMs) {
+  int toplamOrnek = (ORNEK_HIZI * sureMs) / 1000;
+  int16_t bos[128] = {0};
+  int gonderilen = 0;
+  while (gonderilen < toplamOrnek) {
+    sesTamponGonder(bos, sizeof(bos));
+    gonderilen += 64;
+  }
+}
 
-    try:
-        mp3_buf = io.BytesIO()
-        communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                mp3_buf.write(chunk["data"])
-        mp3_veri = mp3_buf.getvalue()
-    except Exception as e:
-        hatalar.append(f"edge:{type(e).__name__}")
+void notaCal(int frekans, int sureMs, int genlik = 9500) {
+  int toplamOrnek = (ORNEK_HIZI * sureMs) / 1000;
+  int16_t tampon[128];
+  int idx = 0;
+  for (int i = 0; i < toplamOrnek; i++) {
+    float zarf = 1.0f;
+    if (i < 120) zarf = (float)i / 120.0f;
+    else if (i > toplamOrnek - 320) zarf = (float)(toplamOrnek - i) / 320.0f;
+    float aci = 2.0f * PI * frekans * i / (float)ORNEK_HIZI;
+    int16_t ornek = (int16_t)constrain((int32_t)(sin(aci) * genlik * zarf), -32767, 32767);
+    tampon[idx++] = ornek;
+    tampon[idx++] = ornek;
+    if (idx == 128) {
+      sesTamponGonder(tampon, sizeof(tampon));
+      idx = 0;
+    }
+  }
+  sessizlikGonder(8);
+}
 
-    if not mp3_veri and gTTS is not None:
-        for tld_alan in ("com.tr", "com"):
-            try:
-                mp3_veri = gtts_senkron_mp3(metin, tld_alan)
-                if mp3_veri:
-                    break
-            except Exception as e:
-                hatalar.append(f"gtts-{tld_alan}:{type(e).__name__}")
+void neseliMelodiCal() {
+  notaCal(587, 90, 9000);
+  notaCal(784, 90, 9000);
+  notaCal(1046, 140, 9500);
+}
 
-    if not mp3_veri:
-        durum_verisi["tts_bilgi"] = "TTS Uretim Hatasi: " + ", ".join(hatalar)
-        return b""
+void dingDongCal() {
+  notaCal(659, 190, 10000);
+  notaCal(523, 280, 10000);
+}
 
-    if miniaudio is not None:
-        try:
-            decoded = miniaudio.decode(
-                mp3_veri,
-                output_format=miniaudio.SampleFormat.SIGNED16,
-                nchannels=1,
-                sample_rate=16000,
-            )
-            pcm = bytes(decoded.samples)
-            if len(pcm) > 0:
-                durum_verisi["tts_bilgi"] = f"OK ({len(pcm)} bayt)"
-                return pcm
-        except Exception as e:
-            hatalar.append(f"miniaudio:{type(e).__name__}")
+void acilAlarmCal() {
+  for (int i = 0; i < 3; i++) {
+    notaCal(980, 110, 10500);
+    notaCal(740, 110, 10500);
+  }
+}
 
-    if av is not None:
-        try:
-            pcm_buf = io.BytesIO()
-            with av.open(io.BytesIO(mp3_veri), format="mp3") as container:
-                resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
-                for frame in container.decode(audio=0):
-                    for resampled in resampler.resample(frame):
-                        pcm_buf.write(resampled.to_ndarray().tobytes())
-            pcm = pcm_buf.getvalue()
-            if len(pcm) > 0:
-                durum_verisi["tts_bilgi"] = f"OK-AV ({len(pcm)} bayt)"
-                return pcm
-        except Exception as e:
-            hatalar.append(f"av:{type(e).__name__}")
+// ==================== CANLI MIKROFON CUBUGU ====================
+void canliMikrofonOlc() {
+  int16_t tampon[64];
+  size_t okunan = 0;
 
-    durum_verisi["tts_bilgi"] = "PCM Cozme Hatasi: " + ", ".join(hatalar)
-    return b""
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  okunan = i2sIn.readBytes((char*)tampon, sizeof(tampon));
+#else
+  i2s_read(I2S_NUM_0, tampon, sizeof(tampon), &okunan, 10);
+#endif
 
-SENTIO_ROL = (
-    "Sen Sentio adinda sevimli, zeki ve sicakkanli bir masaustu arkadas robotu ve ev koruyucususun. "
-    "Kullaniciya samimi, kisa ve dogal Turkce yanit ver (en fazla 2 kisa cumle). "
-    "Emoji kullanma cunku yanitin hoparlorden sesli okunacak."
-)
+  int ornekSayisi = okunan / 2;
+  if (ornekSayisi <= 0) return;
 
-AKTIF_MODELLER = [
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-]
+  int64_t toplam = 0;
+  for (int i = 0; i < ornekSayisi; i++) toplam += tampon[i];
+  int16_t ortalama = (int16_t)(toplam / ornekSayisi);
 
-def temiz_ayar():
-    if types is None:
-        return None
-    try:
-        return types.GenerateContentConfig(max_output_tokens=120)
-    except Exception:
-        return None
+  int32_t tepeGenlik = 0;
+  for (int i = 0; i < ornekSayisi; i++) {
+    int32_t fark = abs((int32_t)tampon[i] - ortalama);
+    if (fark > tepeGenlik) tepeGenlik = fark;
+  }
 
-def aday_modelleri_getir(client) -> list[str]:
-    liste = []
-    if SECILI_MODEL:
-        liste.append(SECILI_MODEL)
-    for m in AKTIF_MODELLER:
-        if m not in liste:
-            liste.append(m)
-    try:
-        for m in client.models.list():
-            ad = (getattr(m, "name", "") or "").replace("models/", "")
-            if "flash" in ad and "image" not in ad and "audio" not in ad and "2.0" not in ad and ad not in liste:
-                liste.append(ad)
-    except Exception:
-        pass
-    return liste
+  tft.drawRect(222, 219, 90, 14, 0x39E7);
+  tft.fillRect(223, 220, 88, 12, ILI9341_BLACK);
+  int barGenislik = constrain(map(tepeGenlik, 0, 2500, 0, 86), 0, 86);
+  if (barGenislik > 0) {
+    uint16_t barRenk = (tepeGenlik > 600) ? ILI9341_GREEN : 0x07FF;
+    tft.fillRect(224, 221, barGenislik, 10, barRenk);
+  }
+}
 
-def gemini_metin_yanit(soru: str) -> tuple[str, str]:
-    global SECILI_MODEL
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return "API anahtari ayarlanmamis.", "Render panelinde GEMINI_API_KEY eksik."
-    if genai is None:
-        return "Sunucu paketi eksik.", "Sunucuda google-genai paketi yuklu degil."
-    client = genai.Client(api_key=api_key)
-    son_hata = ""
-    for model_adi in aday_modelleri_getir(client):
-        try:
-            yanit = client.models.generate_content(
-                model=model_adi,
-                contents=f"{SENTIO_ROL}\nKullanici mesaji: {soru}",
-                config=temiz_ayar(),
-            )
-            if yanit and yanit.text:
-                SECILI_MODEL = model_adi
-                temiz = yanit.text.strip()
-                return temiz, f"[{model_adi}] {temiz}"
-        except Exception as e:
-            son_hata = f"{model_adi}: {e}"
-            continue
-    return "Su an baglanti kuramadim, tekrar dener misin?", f"AI hatasi: {son_hata}"
+// ==================== SENTIO ROBOT YUZU (YALNIZCA CORE 1) ====================
+void ustBarCiz() {
+  uint16_t barRenk = 0x0861;
+  if (aktifMod == MOD_ACIL) barRenk = 0x6000;
+  tft.fillRect(0, 0, 320, 24, barRenk);
+  tft.setTextSize(1);
+  tft.setCursor(10, 8);
 
-def gemini_ses_yanit(wav_bayt: bytes) -> tuple[str, str]:
-    global SECILI_MODEL
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return "API anahtari eksik.", "Render ayarlarinda GEMINI_API_KEY eksik."
-    if genai is None or types is None:
-        return "Sunucu paketi eksik.", "Sunucuda google-genai paketi yuklu degil."
+  if (WiFi.status() != WL_CONNECTED) {
+    tft.setTextColor(ILI9341_RED);
+    tft.print("SENTIO * WI-FI BAGLANIYOR...");
+  } else if (aktifMod == MOD_DINLIYOR) {
+    tft.setTextColor(ILI9341_GREEN);
+    tft.print("SENTIO * SENI DINLIYOR...");
+  } else if (aktifMod == MOD_DUSUNUYOR) {
+    tft.setTextColor(ILI9341_YELLOW);
+    tft.print("SENTIO * DUSUNUYOR...");
+  } else if (aktifMod == MOD_KONUSUYOR) {
+    tft.setTextColor(ILI9341_CYAN);
+    tft.print("SENTIO * KONUSUYOR");
+  } else if (aktifMod == MOD_ZIL) {
+    tft.setTextColor(ILI9341_ORANGE);
+    tft.print("SENTIO * MISAFIR BILDIRIMI!");
+  } else if (aktifMod == MOD_ACIL) {
+    tft.setTextColor(ILI9341_WHITE);
+    tft.print("!!! ACIL DURUM CAGRISI !!!");
+  } else if (aktifMod == MOD_UYKU) {
+    tft.setTextColor(0x841F);
+    tft.print("SENTIO * UYKU MODU (Zzz)");
+  } else if (aktifMod == MOD_MUTLU) {
+    tft.setTextColor(ILI9341_GREEN);
+    tft.print("SENTIO * COK MUTLU!");
+  } else {
+    tft.setTextColor(ILI9341_LIGHTGREY);
+    tft.print("SENTIO * EV KORUYUCUSU");
+  }
 
-    temiz_wav = wav_standartlastir(wav_bayt)
-    if not temiz_wav:
-        return "Sesin cok kisa geldi, tekrar soyler misin?", f"Gecersiz WAV verisi ({len(wav_bayt)} bayt)"
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setCursor(276, 8);
+  tft.print(ekrandakiSaat);
+}
 
-    client = genai.Client(api_key=api_key)
-    ses_parcasi = types.Part.from_bytes(data=temiz_wav, mime_type="audio/wav")
-    son_hata = ""
-    for model_adi in aday_modelleri_getir(client):
-        try:
-            yanit = client.models.generate_content(
-                model=model_adi,
-                contents=[
-                    f"{SENTIO_ROL} Kullanicinin ses kaydini dinle ve dogrudan cevap ver.",
-                    ses_parcasi,
-                ],
-                config=temiz_ayar(),
-            )
-            if yanit and yanit.text:
-                SECILI_MODEL = model_adi
-                temiz = yanit.text.strip()
-                return temiz, f"[{model_adi}] {temiz}"
-        except Exception as e:
-            son_hata = f"{model_adi}: {e}"
-            continue
-    return "Sesini aldim ama su an yanit uretemedim.", f"Sesli AI hatasi ({len(temiz_wav)}B): {son_hata}"
+void altBarCiz(const String& metin) {
+  altAltyazi = metin;
+  uint16_t barRenk = (aktifMod == MOD_ACIL) ? 0x6000 : 0x0861;
+  tft.fillRect(0, 212, 320, 28, barRenk);
+  tft.drawFastHLine(0, 212, 320, 0x18E3);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setTextSize(1);
+  tft.setCursor(10, 222);
+  String kisa = metin;
+  if (kisa.length() > 34) kisa = kisa.substring(0, 31) + "...";
+  tft.print(kisa);
+}
 
-@app.get("/")
-def ana_sayfa():
-    api_hazir = bool(os.environ.get("GEMINI_API_KEY", "").strip()) and (genai is not None)
-    return {
-        "durum": "aktif",
-        "robot": "Sentio",
-        "gemini_hazir": api_hazir,
-        "secili_model": SECILI_MODEL,
-        "tts_bilgi": durum_verisi["tts_bilgi"],
+void agizCizHizli() {
+  tft.fillRect(134, 158, 52, 20, ILI9341_BLACK);
+  int agizH = (animAdim % 2 == 0) ? 14 : 6;
+  tft.fillRoundRect(136, 168 - (agizH / 2), 48, agizH, 6, 0x3FFF);
+}
+
+void yuzCiz(bool gozKapali = false) {
+  tft.fillRect(30, 32, 260, 174, ILI9341_BLACK);
+
+  uint16_t gozRenk = 0x07FF;
+  int solX = 62 + bakisX;
+  int sagX = 182 + bakisX;
+  int gozY = 58 + bakisY;
+  int gozG = 76;
+  int gozYuks = 84;
+
+  if (aktifMod == MOD_UYKU) {
+    gozRenk = 0x5AEB;
+    tft.fillRoundRect(62, 102, 76, 8, 4, gozRenk);
+    tft.fillRoundRect(182, 102, 76, 8, 4, gozRenk);
+    tft.setTextColor(0x841F);
+    tft.setTextSize(2);
+    tft.setCursor(245, 52 - (animAdim % 3) * 6);
+    tft.print("zZ");
+    tft.drawFastHLine(148, 170, 24, gozRenk);
+    return;
+  }
+
+  if (aktifMod == MOD_MUTLU) {
+    gozRenk = 0x07E8;
+    tft.fillRoundRect(62, 68, 76, 52, 26, gozRenk);
+    tft.fillRect(62, 96, 76, 30, ILI9341_BLACK);
+    tft.fillRoundRect(182, 68, 76, 52, 26, gozRenk);
+    tft.fillRect(182, 96, 76, 30, ILI9341_BLACK);
+    tft.fillRoundRect(136, 162, 48, 12, 6, gozRenk);
+    return;
+  }
+
+  if (aktifMod == MOD_DINLIYOR) {
+    gozRenk = 0x07E8;
+    gozG = 82;
+    gozYuks = 90;
+    solX -= 3;
+    sagX -= 3;
+  } else if (aktifMod == MOD_DUSUNUYOR) {
+    gozRenk = 0xFD20;
+    gozYuks = 64;
+    gozY += 8;
+  } else if (aktifMod == MOD_KONUSUYOR) {
+    gozRenk = 0x3FFF;
+  } else if (aktifMod == MOD_ZIL) {
+    gozRenk = 0xFD20;
+    gozG = 80;
+    gozYuks = 88;
+  } else if (aktifMod == MOD_ACIL) {
+    gozRenk = (animAdim % 2 == 0) ? 0xF800 : 0xFFFF;
+    gozG = 84;
+    gozYuks = 90;
+  }
+
+  if (gozKapali) {
+    tft.fillRoundRect(solX, gozY + (gozYuks / 2) - 4, gozG, 9, 4, gozRenk);
+    tft.fillRoundRect(sagX, gozY + (gozYuks / 2) - 4, gozG, 9, 4, gozRenk);
+    return;
+  }
+
+  tft.fillRoundRect(solX, gozY, gozG, gozYuks, 20, gozRenk);
+  tft.fillRoundRect(sagX, gozY, gozG, gozYuks, 20, gozRenk);
+
+  if (aktifMod != MOD_ACIL) {
+    tft.fillCircle(solX + 20, gozY + 20, 7, ILI9341_WHITE);
+    tft.fillCircle(sagX + 20, gozY + 20, 7, ILI9341_WHITE);
+  }
+
+  if (aktifMod == MOD_KONUSUYOR) {
+    int agizH = (animAdim % 2 == 0) ? 14 : 6;
+    tft.fillRoundRect(136, 168 - (agizH / 2), 48, agizH, 6, gozRenk);
+  } else if (aktifMod == MOD_DINLIYOR) {
+    int r = 8 + (animAdim % 3) * 4;
+    tft.drawCircle(160, 174, r, ILI9341_GREEN);
+    tft.fillCircle(160, 174, 5, ILI9341_GREEN);
+  } else if (aktifMod == MOD_DUSUNUYOR) {
+    for (int i = 0; i < 3; i++) {
+      uint16_t c = (i == (animAdim % 3)) ? ILI9341_YELLOW : 0x4208;
+      tft.fillCircle(142 + i * 18, 172, 5, c);
+    }
+  } else if (aktifMod == MOD_ZIL) {
+    tft.fillRoundRect(134, 164, 52, 14, 7, gozRenk);
+  } else if (aktifMod == MOD_ACIL) {
+    tft.fillRoundRect(126, 160, 68, 20, 8, ILI9341_RED);
+  } else {
+    tft.drawFastHLine(146, 170, 28, gozRenk);
+    tft.drawFastHLine(148, 171, 24, gozRenk);
+    tft.drawPixel(145, 169, gozRenk);
+    tft.drawPixel(174, 169, gozRenk);
+  }
+}
+
+void modDegistir(SentioMod yeniMod, const String& altyazi = "") {
+  aktifMod = yeniMod;
+  ustBarCiz();
+  yuzCiz(false);
+  if (altyazi.length() > 0) {
+    altBarCiz(altyazi);
+  }
+}
+
+// ==================== BELLEKTEN AKILLI SES CALICI ====================
+void tamponPcmCal(uint8_t* pcmVeri, size_t toplamBayt) {
+  if (!pcmVeri || toplamBayt < 2) {
+    if (pcmVeri) free(pcmVeri);
+    return;
+  }
+
+  modDegistir(MOD_KONUSUYOR, "Sentio AI yanitliyor...");
+
+  const int16_t* monoOrnekler = (const int16_t*)pcmVeri;
+  size_t toplamOrnek = toplamBayt / 2;
+
+  int16_t stereoTampon[256];
+  size_t islenen = 0;
+  unsigned long sonAgiz = 0;
+
+  while (islenen < toplamOrnek) {
+    size_t blok = (toplamOrnek - islenen > 128) ? 128 : (toplamOrnek - islenen);
+    for (size_t i = 0; i < blok; i++) {
+      float norm = (float)monoOrnekler[islenen + i] / 32768.0f;
+      float dengeli = tanhf(norm * 1.90f) * 0.72f;
+      int16_t ornek = (int16_t)(dengeli * 32767.0f);
+
+      stereoTampon[i * 2]     = ornek;
+      stereoTampon[i * 2 + 1] = ornek;
     }
 
-@app.get("/durum")
-def durum_getir():
-    durum_verisi["saat"] = simdiki_saat()
-    api_hazir = bool(os.environ.get("GEMINI_API_KEY", "").strip()) and (genai is not None)
-    return {**durum_verisi, "gemini_hazir": api_hazir, "gecmis": olay_gecmisi}
+    sesTamponGonder(stereoTampon, blok * 2 * sizeof(int16_t));
+    islenen += blok;
 
-@app.post("/zil-cal")
-def zil_cal():
-    durum_verisi["id"] += 1
-    durum_verisi["saat"] = simdiki_saat()
-    durum_verisi["tur"] = "ZIL"
-    durum_verisi["ifade"] = "ZIL"
-    durum_verisi["baslik"] = "MISAFIR BILDIRIMI (KAPI ZILI)"
-    durum_verisi["metin"] = "Kapida biri var! Sentio sizi bilgilendiriyor."
-    durum_verisi["ses_var"] = False
-    durum_verisi["zil_aktif"] = True
-    durum_verisi["acil_aktif"] = False
-    kayit_ekle("ZIL", "Siyah butona basildi (Misafir / Kapi Zili)")
-    return {"ok": True, "id": durum_verisi["id"]}
-
-@app.post("/acil-durum")
-def acil_durum():
-    durum_verisi["id"] += 1
-    durum_verisi["saat"] = simdiki_saat()
-    durum_verisi["tur"] = "ACIL"
-    durum_verisi["ifade"] = "ACIL"
-    durum_verisi["baslik"] = "ACIL DURUM YARDIM CAGRISI!"
-    durum_verisi["metin"] = "ACIL DURUM BUTONUNA BASILDI! Hemen kontrol edin!"
-    durum_verisi["ses_var"] = False
-    durum_verisi["zil_aktif"] = False
-    durum_verisi["acil_aktif"] = True
-    kayit_ekle("ACIL", "Kirmizi Acil Durum butonuna basildi!")
-    return {"ok": True, "id": durum_verisi["id"]}
-
-@app.post("/alarm-kapat")
-def alarm_kapat():
-    durum_verisi["id"] += 1
-    durum_verisi["saat"] = simdiki_saat()
-    durum_verisi["tur"] = "HAZIR"
-    durum_verisi["ifade"] = "NORMAL"
-    durum_verisi["baslik"] = "SENTIO UYANIK VE HAZIR"
-    durum_verisi["metin"] = "Uyari kapatildi. Ev koruyucusu aktif."
-    durum_verisi["ses_var"] = False
-    durum_verisi["zil_aktif"] = False
-    durum_verisi["acil_aktif"] = False
-    kayit_ekle("BILGI", "Uyari / Alarm kapatildi")
-    return {"ok": True}
-
-@app.post("/ifade")
-async def ifade_degistir(mod: str = Form(...), soz: str = Form("")):
-    global son_pcm_verisi
-    secilen = mod.strip().upper()
-    pcm = await metni_pcm_yap(soz.strip()) if soz.strip() else b""
-    son_pcm_verisi = pcm
-
-    durum_verisi["id"] += 1
-    durum_verisi["saat"] = simdiki_saat()
-    durum_verisi["tur"] = "IFADE"
-    durum_verisi["ifade"] = secilen
-    durum_verisi["baslik"] = f"SENTIO MODU: {secilen}"
-    durum_verisi["metin"] = tft_metin_temizle(soz.strip() or f"Mod degisti: {secilen}")[:90]
-    durum_verisi["ses_var"] = len(pcm) > 0
-    durum_verisi["zil_aktif"] = False
-    durum_verisi["acil_aktif"] = False
-    kayit_ekle("MOD", f"Sentio ifadesi: {secilen}" + (f" ({soz})" if soz else ""))
-    return {"ok": True, "mod": secilen, "ses": len(pcm) > 0}
-
-@app.get("/ses-pcm")
-def ses_pcm_getir():
-    return Response(
-        content=son_pcm_verisi,
-        media_type="application/octet-stream",
-        headers={"Content-Length": str(len(son_pcm_verisi)), "Connection": "close"},
-    )
-
-@app.post("/sesli-sor")
-async def sesli_sor(request: Request):
-    global son_pcm_verisi
-    wav_veri = await request.body()
-    if not wav_veri or len(wav_veri) < 100:
-        return Response(content=b"", media_type="application/octet-stream", headers={"Content-Length": "0"})
-
-    sesli_cevap, log_detay = gemini_ses_yanit(wav_veri)
-    pcm = await metni_pcm_yap(sesli_cevap)
-    son_pcm_verisi = pcm
-
-    durum_verisi["saat"] = simdiki_saat()
-    durum_verisi["tur"] = "SESLI"
-    durum_verisi["baslik"] = "SENTIO SESLI SOHBET"
-    durum_verisi["metin"] = tft_metin_temizle(sesli_cevap)[:90]
-    durum_verisi["zil_aktif"] = False
-    durum_verisi["acil_aktif"] = False
-    kayit_ekle("SESLI", f"Sentio: {log_detay} [{durum_verisi['tts_bilgi']}]")
-    return Response(
-        content=pcm,
-        media_type="application/octet-stream",
-        headers={"Content-Length": str(len(pcm)), "Connection": "close"},
-    )
-
-@app.post("/anons")
-async def anons_gonder(mesaj: str = Form(...)):
-    global son_pcm_verisi
-    temiz_mesaj = mesaj.strip()
-    if not temiz_mesaj:
-        return {"ok": False, "hata": "Bos mesaj"}
-
-    pcm = await metni_pcm_yap(temiz_mesaj)
-    son_pcm_verisi = pcm
-    durum_verisi["id"] += 1
-    durum_verisi["saat"] = simdiki_saat()
-    durum_verisi["tur"] = "ANONS"
-    durum_verisi["ifade"] = "MUTLU"
-    durum_verisi["baslik"] = "SENTIO KONUSUYOR"
-    durum_verisi["metin"] = tft_metin_temizle(temiz_mesaj)[:90]
-    durum_verisi["ses_var"] = len(pcm) > 0
-    durum_verisi["zil_aktif"] = False
-    durum_verisi["acil_aktif"] = False
-    kayit_ekle("SESLEN", f"{temiz_mesaj} [{durum_verisi['tts_bilgi']}]")
-    return {"ok": True, "mesaj": temiz_mesaj, "ses": len(pcm) > 0, "bayt": len(pcm), "bilgi": durum_verisi["tts_bilgi"]}
-
-@app.post("/metin-sor")
-async def metin_sor(soru: str = Form(...)):
-    global son_pcm_verisi
-    temiz_soru = soru.strip()
-    if not temiz_soru:
-        return {"ok": False, "hata": "Bos soru"}
-
-    sesli_cevap, log_detay = gemini_metin_yanit(temiz_soru)
-    pcm = await metni_pcm_yap(sesli_cevap)
-    son_pcm_verisi = pcm
-    durum_verisi["id"] += 1
-    durum_verisi["saat"] = simdiki_saat()
-    durum_verisi["tur"] = "AI"
-    durum_verisi["ifade"] = "MUTLU"
-    durum_verisi["baslik"] = "SENTIO AI YANITI"
-    durum_verisi["metin"] = tft_metin_temizle(sesli_cevap)[:90]
-    durum_verisi["ses_var"] = len(pcm) > 0
-    durum_verisi["zil_aktif"] = False
-    durum_verisi["acil_aktif"] = False
-    kayit_ekle("AI", f"{temiz_soru} -> {log_detay} [{durum_verisi['tts_bilgi']}]")
-    return {"ok": True, "cevap": sesli_cevap, "ses": len(pcm) > 0, "bayt": len(pcm), "bilgi": durum_verisi["tts_bilgi"]}
-
-HTML_PANEL = """<!DOCTYPE html>
-<html lang="tr">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sentio • Arkadaş Robot & Ev Koruyucusu</title>
-  <style>
-    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-    body { margin: 0; background: #070b14; color: #f1f5f9; padding: 16px; display: flex; justify-content: center; }
-    .wrap { width: 100%; max-width: 520px; }
-    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
-    .title { font-size: 20px; font-weight: 800; background: linear-gradient(90deg, #38bdf8, #34d399); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-    .badge { padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #064e3b; color: #34d399; }
-    .badge.zil { background: #78350f; color: #fde68a; animation: pulse 1s infinite; }
-    .badge.acil { background: #7f1d1d; color: #fecaca; animation: pulse .5s infinite; }
-    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .4; } }
-    .warn-bar { display: none; background: #451a03; border: 1px solid #f59e0b; color: #fde68a; padding: 10px 12px; border-radius: 12px; font-size: 12px; margin-bottom: 12px; }
-    .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 18px; padding: 16px; margin-bottom: 14px; box-shadow: 0 10px 28px rgba(0,0,0,.4); }
-    .card.zil-box { border-color: #f59e0b; background: #1f1910; }
-    .card.acil-box { border-color: #ef4444; background: #260e12; }
-    .sec-title { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #94a3b8; margin: 0 0 12px 0; font-weight: 700; }
-    .status-main { font-size: 17px; font-weight: 700; color: #fff; margin-bottom: 4px; }
-    .status-sub { font-size: 14px; color: #cbd5e1; }
-    .mood-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-    .btn-mood { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 10px 6px; border-radius: 14px; font-size: 12px; font-weight: 600; text-align: center; }
-    .btn-mood span { display: block; font-size: 20px; margin-bottom: 4px; }
-    .quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
-    button { border: none; border-radius: 12px; padding: 12px; font-size: 13px; font-weight: 600; cursor: pointer; transition: transform .08s, opacity .2s; }
-    button:active { transform: scale(.97); }
-    button:disabled { opacity: .55; cursor: not-allowed; }
-    .btn-quick { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; text-align: left; }
-    .btn-primary { width: 100%; background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; font-size: 14px; }
-    .btn-ai { width: 100%; background: linear-gradient(135deg, #059669, #10b981); color: #fff; font-size: 14px; }
-    .btn-stop { width: 100%; margin-top: 12px; background: #dc2626; color: #fff; display: none; }
-    input[type=text] { width: 100%; padding: 13px; border-radius: 12px; border: 1px solid #334155; background: #070b14; color: #fff; font-size: 14px; margin-bottom: 10px; outline: none; }
-    input[type=text]:focus { border-color: #38bdf8; }
-    .toast { display: none; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 12px; background: #0f2942; border: 1px solid #0284c7; color: #bae6fd; }
-    .log-item { padding: 9px 0; border-bottom: 1px solid #1e293b; font-size: 13px; display: flex; gap: 8px; }
-    .log-item:last-child { border-bottom: none; }
-    .tag { font-weight: 700; color: #38bdf8; min-width: 68px; }
-    .tag.ZIL { color: #fbbf24; }
-    .tag.ACIL { color: #f87171; }
-    .tag.AI, .tag.SESLI { color: #34d399; }
-    .tag.MOD { color: #c084fc; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="header">
-      <div class="title">Sentio • Arkadaş Robot</div>
-      <div id="connBadge" class="badge">CANLI • --:--</div>
-    </div>
-
-    <div id="apiWarn" class="warn-bar">
-      ⚠️ <b>GEMINI_API_KEY Eksik:</b> Render panelindeki Environment sekmesinden API anahtarını eklediğinde yapay zeka sohbeti aktif olur.
-    </div>
-
-    <div id="toast" class="toast"></div>
-
-    <div id="statusCard" class="card">
-      <div class="sec-title">Sentio Canlı Durumu</div>
-      <div id="stBaslik" class="status-main">Bağlanılıyor...</div>
-      <div id="stMetin" class="status-sub">Lütfen bekleyin...</div>
-      <button id="stopBtn" class="btn-stop" onclick="alarmKapat()">🔕 Uyarıyı / Alarmı Sustur</button>
-    </div>
-
-    <div class="card">
-      <div class="sec-title">Sentio Yüz İfadesi & Ruh Hali</div>
-      <div class="mood-grid">
-        <button class="btn-mood" onclick="ifadeSec('MUTLU', 'Harika bir gün, yanındayım!')"><span>😊</span>Mutlu</button>
-        <button class="btn-mood" onclick="ifadeSec('HAVALI', 'Ev koruyucusu görev başında!')"><span>😎</span>Koruyucu</button>
-        <button class="btn-mood" onclick="ifadeSec('NORMAL', '')"><span>🤖</span>Uyanık</button>
-        <button class="btn-mood" onclick="ifadeSec('UYKU', 'Biraz dinleniyorum, ihtiyacın olursa buradayım.')"><span>😴</span>Uyku</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="sec-title">Sentio Üzerinden Sesli Karşılama & Hatırlatıcı</div>
-      <div class="quick-grid">
-        <button class="btn-quick" onclick="anonsGonder('Hoş geldiniz! Sentio ev koruyucusu sizi selamlıyor.')">✨ Misafir Karşıla</button>
-        <button class="btn-quick" onclick="anonsGonder('Küçük bir mola verip bir bardak su içme zamanı!')">💧 Su & Mola Hatırlat</button>
-        <button class="btn-quick" onclick="anonsGonder('İlaç ve sağlık kontrolü saatiniz geldi, lütfen unutmayın.')">💊 İlaç Hatırlatıcı</button>
-        <button class="btn-quick" onclick="anonsGonder('Her şey yolunda, güvenlik sistemi aktif durumda.')">🛡️ Güvenlik Raporu</button>
-      </div>
-      <form onsubmit="event.preventDefault(); anonsGonder(this.mesaj.value, this);">
-        <input type="text" name="mesaj" placeholder="Sentio'nun kendi sesiyle söylemesini istediğin cümle..." required>
-        <button type="submit" class="btn-primary">🔊 Sentio'ya Söylet</button>
-      </form>
-    </div>
-
-    <div class="card">
-      <div class="sec-title">Sentio AI Asistana Sor</div>
-      <form onsubmit="event.preventDefault(); aiSor(this.soru.value, this);">
-        <input type="text" name="soru" placeholder="Sentio'ya sohbet sorusu sor, şaka iste veya komut ver..." required>
-        <button type="submit" class="btn-ai">🧠 AI Yanıtla ve Seslendir</button>
-      </form>
-    </div>
-
-    <div class="card">
-      <div class="sec-title">Etkileşim & Güvenlik Günlüğü</div>
-      <div id="logList">Henüz kayıt yok.</div>
-    </div>
-  </div>
-
-  <script>
-    function bildirimGoster(metin) {
-      const t = document.getElementById('toast');
-      t.textContent = metin;
-      t.style.display = 'block';
-      setTimeout(() => { t.style.display = 'none'; }, 4000);
+    if (millis() - sonAgiz > 170) {
+      sonAgiz = millis();
+      animAdim++;
+      agizCizHizli();
     }
+  }
 
-    async function durumYenile() {
-      try {
-        const res = await fetch('/durum');
-        const d = await res.json();
-        document.getElementById('stBaslik').textContent = d.baslik;
-        document.getElementById('stMetin').textContent = d.metin;
-        document.getElementById('apiWarn').style.display = d.gemini_hazir ? 'none' : 'block';
+  free(pcmVeri);
+  sessizlikGonder(30);
+  modDegistir(temelIfade, "BOOT basili tut: Konus");
+}
 
-        const badge = document.getElementById('connBadge');
-        const card = document.getElementById('statusCard');
-        const stopBtn = document.getElementById('stopBtn');
-        badge.className = 'badge';
-        card.className = 'card';
-        stopBtn.style.display = 'none';
+// ==================== MIKROFON KAYIT (CORE 1) ====================
+void wavBaslikYaz(uint8_t* hdr, uint32_t veriBoyutu) {
+  uint32_t toplamBoyut = veriBoyutu + 36;
+  uint32_t baytHizi = ORNEK_HIZI * 2;
+  memcpy(hdr, "RIFF", 4);
+  memcpy(hdr + 4, &toplamBoyut, 4);
+  memcpy(hdr + 8, "WAVEfmt ", 8);
+  uint32_t fmtBoyut = 16;
+  uint16_t sesFormat = 1;
+  uint16_t kanal = 1;
+  uint32_t ornekHizi = ORNEK_HIZI;
+  uint16_t blokHiza = 2;
+  uint16_t bitDerinlik = 16;
+  memcpy(hdr + 16, &fmtBoyut, 4);
+  memcpy(hdr + 20, &sesFormat, 2);
+  memcpy(hdr + 22, &kanal, 2);
+  memcpy(hdr + 24, &ornekHizi, 4);
+  memcpy(hdr + 28, &baytHizi, 4);
+  memcpy(hdr + 32, &blokHiza, 2);
+  memcpy(hdr + 34, &bitDerinlik, 2);
+  memcpy(hdr + 36, "data", 4);
+  memcpy(hdr + 40, &veriBoyutu, 4);
+}
 
-        if (d.acil_aktif) {
-          badge.textContent = '🚨 ACİL DURUM • ' + d.saat;
-          badge.classList.add('acil');
-          card.classList.add('acil-box');
-          stopBtn.style.display = 'block';
-        } else if (d.zil_aktif) {
-          badge.textContent = '🔔 MİSAFİR / ZİL • ' + d.saat;
-          badge.classList.add('zil');
-          card.classList.add('zil-box');
-          stopBtn.style.display = 'block';
+void sesKaydet() {
+  if (bekleyenWavTampon != nullptr || yanitHazir) return;
+
+  kayitAktif = true;
+  bool psramVar = psramFound();
+  float kayitSuresi = psramVar ? 3.5f : 1.6f;
+  size_t maxOrnek = (size_t)(ORNEK_HIZI * kayitSuresi);
+  size_t maxBayt = maxOrnek * sizeof(int16_t);
+
+  uint8_t* wavTampon = psramVar
+    ? (uint8_t*)ps_malloc(maxBayt + 44)
+    : (uint8_t*)malloc(maxBayt + 44);
+
+  if (!wavTampon) {
+    kayitAktif = false;
+    altBarCiz("Bellek yetersiz!");
+    return;
+  }
+
+  modDegistir(MOD_DINLIYOR, "Konusun... Birakinca gonderilir");
+  notaCal(880, 35, 8500);
+
+  uint8_t copTampon[256];
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  i2sIn.readBytes((char*)copTampon, sizeof(copTampon));
+#else
+  size_t copOkunan = 0;
+  i2s_read(I2S_NUM_0, copTampon, sizeof(copTampon), &copOkunan, 10);
+#endif
+
+  int16_t* pcmHedef = (int16_t*)(wavTampon + 44);
+  size_t kaydedilenBayt = 0;
+  unsigned long sonHalka = 0;
+
+  while (digitalRead(BOOT_BTN) == LOW && kaydedilenBayt < maxBayt) {
+    size_t kalan = maxBayt - kaydedilenBayt;
+    size_t blok = (kalan < 1024) ? kalan : 1024;
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    size_t okunan = i2sIn.readBytes((char*)((uint8_t*)pcmHedef + kaydedilenBayt), blok);
+#else
+    size_t okunan = 0;
+    i2s_read(I2S_NUM_0, (uint8_t*)pcmHedef + kaydedilenBayt, blok, &okunan, 30);
+#endif
+    kaydedilenBayt += okunan;
+
+    if (millis() - sonHalka > 160) {
+      sonHalka = millis();
+      animAdim++;
+      yuzCiz(false);
+    }
+  }
+
+  if (kaydedilenBayt > 4800) {
+    kaydedilenBayt -= 1440;
+  }
+  kaydedilenBayt &= ~((size_t)1);
+
+  size_t ornekSayisi = kaydedilenBayt / 2;
+  if (ornekSayisi < 3200) {
+    free(wavTampon);
+    kayitAktif = false;
+    modDegistir(temelIfade, "Kisa basildi, 2 sn basili tutun");
+    return;
+  }
+
+  int64_t toplam = 0;
+  for (size_t i = 0; i < ornekSayisi; i++) toplam += pcmHedef[i];
+  int16_t ortalama = (int16_t)(toplam / (int64_t)ornekSayisi);
+
+  int32_t hamTepe = 1;
+  size_t baslangicOrnek = (ornekSayisi > 400) ? 200 : 0;
+  for (size_t i = baslangicOrnek; i < ornekSayisi; i++) {
+    int32_t fark = abs((int32_t)pcmHedef[i] - ortalama);
+    if (fark > hamTepe) hamTepe = fark;
+  }
+
+  float dinamikKazanc = 25000.0f / (float)hamTepe;
+  dinamikKazanc = constrain(dinamikKazanc, 10.0f, 22.0f);
+
+  for (size_t i = 0; i < ornekSayisi; i++) {
+    int32_t temiz = (int32_t)((float)(pcmHedef[i] - ortalama) * dinamikKazanc);
+    pcmHedef[i] = (int16_t)constrain(temiz, -32767, 32767);
+  }
+
+  wavBaslikYaz(wavTampon, kaydedilenBayt);
+  bekleyenWavBoyut = kaydedilenBayt + 44;
+  bekleyenWavTampon = wavTampon;
+  kayitAktif = false;
+
+  modDegistir(MOD_DUSUNUYOR, "Sentio AI yanit hazirliyor...");
+  if (agGorevHandle != NULL) {
+    xTaskNotifyGive(agGorevHandle);
+  }
+}
+
+// ==================== AG ISLEMLERI (CORE 0 - EKRANA ASLA DOKUNMAZ) ====================
+void ekranBilgisiGonder(SentioMod mod, const String& altyazi, int sesEfekti = 0) {
+  portENTER_CRITICAL(&veriKilidi);
+  hedefMod = mod;
+  paylasilanAltyazi = altyazi;
+  if (sesEfekti > 0) bekleyenSesEfekt = sesEfekti;
+  durumGuncelle = true;
+  portEXIT_CRITICAL(&veriKilidi);
+}
+
+bool httpAkisiniBellegeAl(HTTPClient* http) {
+  if (yanitHazir || yanitPcmTampon != nullptr) return false;
+
+  WiFiClient* akis = http->getStreamPtr();
+  akis->setTimeout(400);
+
+  int sunucuBoyut = http->getSize();
+  bool psramVar = psramFound();
+  size_t maxBoyut = psramVar ? 320000 : 110000; // PSRAM varsa 10 sn, yoksa 3.5 sn ses
+
+  size_t hedefKapasite = (sunucuBoyut > 0 && (size_t)sunucuBoyut < maxBoyut)
+    ? (size_t)sunucuBoyut
+    : maxBoyut;
+
+  uint8_t* tampon = psramVar
+    ? (uint8_t*)ps_malloc(hedefKapasite)
+    : (uint8_t*)malloc(hedefKapasite);
+
+  if (!tampon) return false;
+
+  size_t toplamOkunan = 0;
+  unsigned long sonVeri = millis();
+  unsigned long baslangic = millis();
+
+  while (toplamOkunan < hedefKapasite && (millis() - baslangic < 30000)) {
+    vTaskDelay(1);
+    if (sunucuBoyut > 0 && toplamOkunan >= (size_t)sunucuBoyut) break;
+
+    size_t kalan = hedefKapasite - toplamOkunan;
+    if (sunucuBoyut > 0 && (toplamOkunan + kalan > (size_t)sunucuBoyut)) {
+      kalan = (size_t)sunucuBoyut - toplamOkunan;
+    }
+    if (kalan > 1024) kalan = 1024;
+
+    int okunan = akis->read(tampon + toplamOkunan, kalan);
+    if (okunan > 0) {
+      toplamOkunan += okunan;
+      sonVeri = millis();
+    } else {
+      if (!http->connected() && akis->available() == 0) break;
+      if (toplamOkunan > 0 && (millis() - sonVeri > 900)) break;
+      if (toplamOkunan == 0 && (millis() - baslangic > 5000)) break;
+      delay(2);
+    }
+  }
+
+  toplamOkunan &= ~((size_t)1);
+  if (toplamOkunan < 320) {
+    free(tampon);
+    return false;
+  }
+
+  yanitPcmTampon = tampon;
+  yanitPcmBoyut = toplamOkunan;
+  yanitHazir = true;
+  return true;
+}
+
+void panelSesIndir() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setHandshakeTimeout(12);
+
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(25000);
+
+  if (!http.begin(client, String(SUNUCU_URL) + "/ses-pcm")) return;
+
+  if (http.GET() == 200) {
+    httpAkisiniBellegeAl(&http);
+  }
+  http.end();
+}
+
+void sesliSoruGonder(uint8_t* wavVeri, size_t toplamBoyut) {
+  bool basarili = false;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setHandshakeTimeout(15);
+
+    HTTPClient http;
+    http.useHTTP10(true);
+    http.setTimeout(45000);
+
+    if (http.begin(client, String(SUNUCU_URL) + "/sesli-sor")) {
+      http.addHeader("Content-Type", "audio/wav");
+      int kod = http.POST(wavVeri, toplamBoyut);
+      free(wavVeri);
+      wavVeri = nullptr;
+
+      if (kod == 200) {
+        basarili = httpAkisiniBellegeAl(&http);
+      } else if (kod == -11) {
+        ekranBilgisiGonder(MOD_DUSUNUYOR, "Yanit sunucudan cekiliyor...");
+        http.end();
+        panelSesIndir();
+        return;
+      } else {
+        ekranBilgisiGonder(temelIfade, "Sunucu hatasi: " + String(kod));
+      }
+      http.end();
+    }
+  }
+
+  if (wavVeri) free(wavVeri);
+  if (!basarili && !yanitHazir) {
+    ekranBilgisiGonder(temelIfade, "BOOT basili tut: Konus");
+  }
+}
+
+void sunucuDurumKontrol() {
+  if (kayitAktif || yanitHazir) return;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    if (millis() - sonWifiDeneme > 8000) {
+      sonWifiDeneme = millis();
+      WiFi.reconnect();
+    }
+    return;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setHandshakeTimeout(10);
+
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(10000);
+
+  if (!http.begin(client, String(SUNUCU_URL) + "/durum")) return;
+
+  if (http.GET() == 200) {
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, http.getStream());
+    http.end();
+
+    if (!err) {
+      int gelenId = doc["id"] | 0;
+      String gelenSaat = String((const char*)(doc["saat"] | "--:--"));
+      String gelenTur = String((const char*)(doc["tur"] | "HAZIR"));
+      String gelenIfade = String((const char*)(doc["ifade"] | "NORMAL"));
+      String gelenMetin = String((const char*)(doc["metin"] | ""));
+      bool sesVar = doc["ses_var"] | false;
+
+      portENTER_CRITICAL(&veriKilidi);
+      paylasilanSaat = gelenSaat;
+      portEXIT_CRITICAL(&veriKilidi);
+
+      if (sonIslenenMesajId == -1) {
+        sonIslenenMesajId = gelenId;
+      } else if (gelenId > sonIslenenMesajId) {
+        sonIslenenMesajId = gelenId;
+
+        if (gelenTur == "ZIL") {
+          uyariBitisZamani = millis() + 8000;
+          ekranBilgisiGonder(MOD_ZIL, gelenMetin, 2);
+        } else if (gelenTur == "ACIL") {
+          uyariBitisZamani = millis() + 12000;
+          ekranBilgisiGonder(MOD_ACIL, gelenMetin, 3);
         } else {
-          badge.textContent = 'CANLI • ' + d.saat;
-        }
+          if (gelenIfade == "MUTLU") temelIfade = MOD_MUTLU;
+          else if (gelenIfade == "UYKU") temelIfade = MOD_UYKU;
+          else temelIfade = MOD_HAZIR;
 
-        const logList = document.getElementById('logList');
-        if (d.gecmis && d.gecmis.length > 0) {
-          logList.innerHTML = d.gecmis.map(item =>
-            `<div class="log-item"><span class="tag ${item.tur}">[${item.saat}] ${item.tur}</span><span>${item.detay}</span></div>`
-          ).join('');
+          if (sesVar) {
+            panelSesIndir();
+          } else {
+            ekranBilgisiGonder(temelIfade, gelenMetin, (temelIfade == MOD_MUTLU) ? 1 : 0);
+          }
         }
-      } catch (e) {}
-    }
-
-    async function ifadeSec(mod, soz) {
-      const fd = new FormData();
-      fd.append('mod', mod);
-      fd.append('soz', soz);
-      const res = await fetch('/ifade', { method: 'POST', body: fd });
-      const data = await res.json();
-      if (data.ok) {
-        bildirimGoster('🤖 Sentio modu güncellendi: ' + mod);
-        durumYenile();
       }
     }
+  } else {
+    http.end();
+  }
+}
 
-    async function alarmKapat() {
-      await fetch('/alarm-kapat', { method: 'POST' });
-      bildirimGoster('Uyarı kapatıldı.');
-      durumYenile();
+void agKontrolGorevi(void* param) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1800));
+    if (kayitAktif || bootTetiklendi || digitalRead(BOOT_BTN) == LOW) continue;
+
+    if (bekleyenWavTampon != nullptr) {
+      uint8_t* gonderilecek = (uint8_t*)bekleyenWavTampon;
+      size_t boyut = bekleyenWavBoyut;
+      bekleyenWavTampon = nullptr;
+      bekleyenWavBoyut = 0;
+      sesliSoruGonder(gonderilecek, boyut);
+      continue;
     }
 
-    async function anonsGonder(mesaj, formEl) {
-      if (!mesaj || !mesaj.trim()) return;
-      const btn = formEl ? formEl.querySelector('button') : null;
-      if (btn) { btn.disabled = true; btn.textContent = 'Sentio Hazırlanıyor...'; }
-      try {
-        const fd = new FormData();
-        fd.append('mesaj', mesaj);
-        const res = await fetch('/anons', { method: 'POST', body: fd });
-        const data = await res.json();
-        if (data.ok) {
-          bildirimGoster((data.ses ? '🔊 Ses Hazır (' + data.bilgi + '): ' : '⚠️ ' + data.bilgi + ' -> ') + mesaj);
-          if (formEl) formEl.reset();
-          durumYenile();
-        }
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = "🔊 Sentio'ya Söylet"; }
+    if (aktifMod == MOD_DINLIYOR || aktifMod == MOD_DUSUNUYOR || aktifMod == MOD_KONUSUYOR) continue;
+    sunucuDurumKontrol();
+  }
+}
+
+// ==================== SETUP & LOOP (CORE 1) ====================
+void setup() {
+  Serial.begin(115200);
+  int resetKodu = (int)esp_reset_reason();
+
+  pinMode(BOOT_BTN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(BOOT_BTN), bootKesmesi, FALLING);
+
+  pinMode(TFT_RST, OUTPUT);
+  digitalWrite(TFT_RST, HIGH);
+  delay(20);
+  digitalWrite(TFT_RST, LOW);
+  delay(50);
+  digitalWrite(TFT_RST, HIGH);
+  delay(150);
+
+  SPI.begin(TFT_CLK, -1, TFT_MOSI, TFT_CS);
+  tft.begin(24000000);
+  tft.setRotation(1);
+  tft.fillScreen(ILI9341_BLACK);
+
+  ustBarCiz();
+  yuzCiz(false);
+  altBarCiz("Baslatiliyor (R:" + String(resetKodu) + ")");
+
+  sesSisteminiBaslat();
+
+  altBarCiz("Wi-Fi agina baglaniliyor...");
+  WiFi.mode(WIFI_STA);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
+  WiFi.setTxPower(WIFI_POWER_13dBm);
+  WiFi.begin(WIFI_ADI, WIFI_SIFRE);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(400);
+    bakisX = (bakisX == 0) ? 10 : -10;
+    yuzCiz(false);
+  }
+
+  bakisX = 0;
+  modDegistir(MOD_HAZIR, "BOOT basili tut: Konus");
+  neseliMelodiCal();
+
+  xTaskCreatePinnedToCore(agKontrolGorevi, "AgGorevi", 20480, NULL, 1, &agGorevHandle, 0);
+}
+
+void loop() {
+  if (bootTetiklendi || digitalRead(BOOT_BTN) == LOW) {
+    bootTetiklendi = false;
+    delay(15);
+    if (digitalRead(BOOT_BTN) == LOW) {
+      sesKaydet();
+      while (digitalRead(BOOT_BTN) == LOW) delay(10);
+      bootTetiklendi = false;
+    }
+  }
+
+  if (yanitHazir) {
+    uint8_t* sesVeri = (uint8_t*)yanitPcmTampon;
+    size_t boyut = yanitPcmBoyut;
+    yanitPcmTampon = nullptr;
+    yanitPcmBoyut = 0;
+    yanitHazir = false;
+    tamponPcmCal(sesVeri, boyut);
+  }
+
+  String yeniSaat;
+  bool saatDegisti = false;
+  portENTER_CRITICAL(&veriKilidi);
+  if (paylasilanSaat != ekrandakiSaat) {
+    yeniSaat = paylasilanSaat;
+    saatDegisti = true;
+  }
+  bool guncelle = durumGuncelle;
+  SentioMod yeniMod = hedefMod;
+  String yeniYazi = paylasilanAltyazi;
+  int efekt = bekleyenSesEfekt;
+  durumGuncelle = false;
+  bekleyenSesEfekt = 0;
+  portEXIT_CRITICAL(&veriKilidi);
+
+  if (saatDegisti) {
+    ekrandakiSaat = yeniSaat;
+    ustBarCiz();
+  }
+
+  if (guncelle) {
+    modDegistir(yeniMod, yeniYazi);
+    if (efekt == 1) neseliMelodiCal();
+    else if (efekt == 2) dingDongCal();
+    else if (efekt == 3) acilAlarmCal();
+  }
+
+  if ((aktifMod == MOD_ZIL || aktifMod == MOD_ACIL) && millis() > uyariBitisZamani) {
+    modDegistir(temelIfade, "BOOT basili tut: Konus");
+  }
+
+  if (aktifMod == MOD_HAZIR || aktifMod == MOD_MUTLU || aktifMod == MOD_UYKU) {
+    if (millis() - sonMikTest > 150) {
+      sonMikTest = millis();
+      canliMikrofonOlc();
+    }
+
+    if (aktifMod == MOD_HAZIR) {
+      if (millis() - sonGozKirpma > 3600) {
+        sonGozKirpma = millis();
+        yuzCiz(true);
+        delay(110);
+        yuzCiz(false);
+      } else if (millis() - sonAnimasyon > 2200) {
+        sonAnimasyon = millis();
+        int yonler[] = {0, -8, 0, 8, 0};
+        bakisX = yonler[animAdim % 5];
+        animAdim++;
+        yuzCiz(false);
+      }
+    } else if (aktifMod == MOD_UYKU) {
+      if (millis() - sonAnimasyon > 900) {
+        sonAnimasyon = millis();
+        animAdim++;
+        yuzCiz(false);
       }
     }
-
-    async function aiSor(soru, formEl) {
-      if (!soru || !soru.trim()) return;
-      const btn = formEl.querySelector('button');
-      btn.disabled = true;
-      btn.textContent = 'Sentio Düşünüyor...';
-      try {
-        const fd = new FormData();
-        fd.append('soru', soru);
-        const res = await fetch('/metin-sor', { method: 'POST', body: fd });
-        const data = await res.json();
-        if (data.ok) {
-          bildirimGoster((data.ses ? '🔊 Ses Hazır (' + data.bilgi + '): ' : '⚠️ ' + data.bilgi + ' -> ') + data.cevap);
-          formEl.reset();
-          durumYenile();
-        }
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '🧠 AI Yanıtla ve Seslendir';
-      }
+  } else if (aktifMod == MOD_ACIL) {
+    if (millis() - sonAnimasyon > 350) {
+      sonAnimasyon = millis();
+      animAdim++;
+      yuzCiz(false);
     }
+  }
 
-    durumYenile();
-    setInterval(durumYenile, 2000);
-  </script>
-</body>
-</html>
-"""
-
-@app.get("/panel", response_class=HTMLResponse)
-def panel_sayfasi():
-    return HTML_PANEL
+  delay(10);
+}
