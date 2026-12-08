@@ -533,4 +533,70 @@ HTML_PANEL = """<!DOCTYPE html>
     }
 
     async function ifadeSec(mod, soz) {
-      const fd
+      const fd = new FormData();
+      fd.append('mod', mod);
+      fd.append('soz', soz);
+      const res = await fetch('/ifade', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (data.ok) {
+        bildirimGoster('🤖 Sentio modu güncellendi: ' + mod);
+        durumYenile();
+      }
+    }
+
+    async function alarmKapat() {
+      await fetch('/alarm-kapat', { method: 'POST' });
+      bildirimGoster('Uyarı kapatıldı.');
+      durumYenile();
+    }
+
+    async function anonsGonder(mesaj, formEl) {
+      if (!mesaj || !mesaj.trim()) return;
+      const btn = formEl ? formEl.querySelector('button') : null;
+      if (btn) { btn.disabled = true; btn.textContent = 'Sentio Hazırlanıyor...'; }
+      try {
+        const fd = new FormData();
+        fd.append('mesaj', mesaj);
+        const res = await fetch('/anons', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (data.ok) {
+          bildirimGoster((data.ses ? '🔊 Ses Hazır (' + data.bilgi + '): ' : '⚠️ ' + data.bilgi + ' -> ') + mesaj);
+          if (formEl) formEl.reset();
+          durumYenile();
+        }
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "🔊 Sentio'ya Söylet"; }
+      }
+    }
+
+    async function aiSor(soru, formEl) {
+      if (!soru || !soru.trim()) return;
+      const btn = formEl.querySelector('button');
+      btn.disabled = true;
+      btn.textContent = 'Sentio Düşünüyor...';
+      try {
+        const fd = new FormData();
+        fd.append('soru', soru);
+        const res = await fetch('/metin-sor', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (data.ok) {
+          bildirimGoster((data.ses ? '🔊 Ses Hazır (' + data.bilgi + '): ' : '⚠️ ' + data.bilgi + ' -> ') + data.cevap);
+          formEl.reset();
+          durumYenile();
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '🧠 AI Yanıtla ve Seslendir';
+      }
+    }
+
+    durumYenile();
+    setInterval(durumYenile, 2000);
+  </script>
+</body>
+</html>
+"""
+
+@app.get("/panel", response_class=HTMLResponse)
+def panel_sayfasi():
+    return HTML_PANEL
