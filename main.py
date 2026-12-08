@@ -1,210 +1,195 @@
-import os
 import io
-import json
-import base64
-import asyncio
-import datetime
-from typing import List, Dict
-from fastapi import FastAPI, UploadFile, File
-from fastapi.responses import JSONResponse
-from google import genai
-from google.genai import types
-from tavily import TavilyClient
+import os
+from datetime import datetime, timedelta, timezone
+from fastapi import FastAPI, Form
+from fastapi.responses import HTMLResponse, Response
 import edge_tts
+import av
 
-# ==================== API ANAHTARLARI ====================
-GEMINI_API_KEY = "AQ.Ab8RN6K1Z7j2R3DOBHxrP55iIvnocPRYDwOd8rnb403duVUB1w"
-TAVILY_API_KEY = "tvly-3Q9q77-TURdhbkCLrX11a9ZLCAf28z5AY00Uovc9WjlkI7iDd"
-# =========================================================
+try:
+    from google import genai
+except Exception:
+    genai = None
 
-app = FastAPI(title="Akilli Kapi Zili AI Merkezi")
+app = FastAPI()
 
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
-tavily_client = TavilyClient(api_key=TAVILY_API_KEY)
+TR_SAAT_DILIMI = timezone(timedelta(hours=3))
 
-# Son 5 konusma turu hafizasi
-konusma_gecmisi: List[Dict[str, str]] = []
+def simdiki_saat() -> str:
+    return datetime.now(TR_SAAT_DILIMI).strftime("%H:%M")
 
-KULLANICI_PROFILI = (
-    "Kullanicinin adi Mehmet Emir Avci, 2006 dogumlu, Gaziantep Universitesi Teknik Bilimler MYO "
-    "Robotik ve Yapay Zeka bolumu ogrencisi, Gaziantep/Turkiye'de yasiyor. "
-    "Kullaniciya samimi sekilde 'Kral' diye hitap et. "
-    "Cevaplarin net, dogru, dogal ve sesli okunmaya uygun akici Turkce cumleler olsun; "
-    "markdown isaretleri (*, #, -) veya emoji kullanma. Maksimum 2-3 kisa cumle kur."
-)
+def tft_metin_temizle(metin: str) -> str:
+    ceviri = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+    return metin.translate(ceviri)
 
-def guncel_tarih_saat() -> str:
-    simdi = datetime.datetime.now()
-    aylar = [
-        "Ocak", "Subat", "Mart", "Nisan", "Mayis", "Haziran",
-        "Temmuz", "Agustos", "Eylul", "Ekim", "Kasim", "Aralik"
-    ]
-    sezon_bas = simdi.year if simdi.month >= 7 else simdi.year - 1
-    return (
-        f"{simdi.day} {aylar[simdi.month - 1]} {simdi.year} Saat {simdi.strftime('%H:%M')} "
-        f"(Aktif Spor Sezonu: {sezon_bas}-{sezon_bas + 1})"
-    )
+durum_verisi = {
+    "id": 1,
+    "saat": simdiki_saat(),
+    "baslik": "SISTEM HAZIR",
+    "metin": "Hos geldiniz! Zile basabilirsiniz.",
+    "ses_var": False,
+}
 
-def web_arastir(sorgu_tr: str, sorgu_en: str) -> str:
-    """Turkce ve Ingilizce kaynaklardan genis baglamli canli veri toplar."""
-    kanitlar = []
-    for etiket, sorgu in [("TR Kaynak", sorgu_tr), ("EN Kaynak", sorgu_en)]:
-        if not sorgu:
-            continue
-        try:
-            sonuc = tavily_client.search(
-                query=sorgu,
-                search_depth="advanced",
-                max_results=4,
-                include_answer=True
-            )
-            if sonuc.get("answer"):
-                kanitlar.append(f"[{etiket} Ozet]: {sonuc['answer']}")
-            for r in sonuc.get("results", []):
-                baslik = r.get("title", "")
-                tarih = r.get("published_date", "")
-                icerik = r.get("content", "")[:1200]
-                kanitlar.append(f"[{etiket} | {baslik} | {tarih}]: {icerik}")
-        except Exception as e:
-            print(f"Tavily ({etiket}) hatasi:", e)
-    return "\n".join(kanitlar)
+son_pcm_verisi = b""
+olay_gecmisi = []
 
-async def metni_sese_cevir_wav(metin: str) -> str:
-    """Turkce dogal sesle (AhmetNeural) metni okur ve Base64 MP3/WAV verisi uretir."""
+def kayit_ekle(tur: str, detay: str):
+    olay_gecmisi.insert(0, f"[{simdiki_saat()}] {tur}: {detay}")
+    del olay_gecmisi[15:]
+
+async def metni_pcm_yap(metin: str) -> bytes:
+    communicate = edge_tts.Communicate(metin, "tr-TR-AhmetNeural")
+    mp3_buf = io.BytesIO()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            mp3_buf.write(chunk["data"])
+    mp3_buf.seek(0)
+
+    pcm_buf = io.BytesIO()
+    with av.open(mp3_buf, format="mp3") as container:
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        for frame in container.decode(audio=0):
+            for resampled in resampler.resample(frame):
+                pcm_buf.write(resampled.to_ndarray().tobytes())
+    return pcm_buf.getvalue()
+
+def gemini_yanit_al(soru: str) -> str:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key or genai is None:
+        return f"Mesajiniz alindi: {soru}"
     try:
-        iletisim = edge_tts.Communicate(metin, voice="tr-TR-AhmetNeural", rate="+5%")
-        ses_parcalari = bytearray()
-        async for parca in iletisim.stream():
-            if parca["type"] == "audio":
-                ses_parcalari.extend(parca["data"])
-        return base64.b64encode(bytes(ses_parcalari)).decode("utf-8")
-    except Exception as e:
-        print("TTS hatasi:", e)
-        return ""
+        client = genai.Client(api_key=api_key)
+        yanit = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=(
+                "Sen bir akilli kapi zili sesli asistanisin. "
+                "Kapiya gelen misafire veya ev sahibine kisa, net ve nazik Turkce yanit ver (en fazla 2 cumle). "
+                f"Mesaj: {soru}"
+            ),
+        )
+        return (yanit.text or "").strip() or f"Mesajiniz alindi: {soru}"
+    except Exception:
+        return f"Mesajiniz iletildi: {soru}"
 
 @app.get("/")
-def saglik_kontrolu():
+def ana_sayfa():
     return {"durum": "aktif", "mesaj": "Akilli Kapi Zili AI Beyni Hazir Kral!"}
 
-@app.post("/sesli-sor")
-async def sesli_sor(audio: UploadFile = File(...), sesli_yanit: bool = False):
-    try:
-        wav_bytes = await audio.read()
-        tarih_bilgisi = guncel_tarih_saat()
+@app.get("/durum")
+def durum_getir():
+    durum_verisi["saat"] = simdiki_saat()
+    return durum_verisi
 
-        # 1. ADIM: Sesi kelimesi kelimesine Turkce metne dok (ASR)
-        asr_yanit = gemini_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[
-                types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                (
-                    "Ses kaydindaki Turkce konusmayi kelimesi kelimesine aynen yaz. "
-                    "Yorum ekleme, soruyu cevaplama. Anlasilir konusma yoksa sadece 'ANLASILMADI' yaz."
-                )
-            ],
-            config=types.GenerateContentConfig(temperature=0.0)
-        )
-        duyulan_soru = (asr_yanit.text or "").strip()
-        print(f"\n[DUYULAN SORU]: {duyulan_soru}")
+@app.post("/zil-cal")
+def zil_cal():
+    durum_verisi["id"] += 1
+    durum_verisi["saat"] = simdiki_saat()
+    durum_verisi["baslik"] = "ZILE BASILDI!"
+    durum_verisi["metin"] = "Kapida biri var! Panelden yanit verebilirsiniz."
+    durum_verisi["ses_var"] = False
+    kayit_ekle("ZIL", "Kapida zile basildi")
+    return {"ok": True, "id": durum_verisi["id"]}
 
-        if not duyulan_soru or "ANLASILMADI" in duyulan_soru.upper():
-            hata_metni = "Sesin tam anlasilmadi Kral, tekrar soyler misin?"
-            return JSONResponse({
-                "basarili": False,
-                "soru": "",
-                "cevap": hata_metni,
-                "ses_b64": ""
-            })
+@app.get("/ses-pcm")
+def ses_pcm_getir():
+    return Response(content=son_pcm_verisi, media_type="application/octet-stream")
 
-        # 2. ADIM: Akilli Planlayici (Guncel arama gerekiyor mu?)
-        gecmis_metin = ""
-        if konusma_gecmisi:
-            gecmis_metin = "Onceki konusmalar:\n" + "\n".join(
-                [f"- Kullanici: {g['soru']} | Asistan: {g['cevap']}" for g in konusma_gecmisi[-4:]]
-            )
+@app.post("/anons")
+async def anons_gonder(mesaj: str = Form(...)):
+    global son_pcm_verisi
+    temiz_mesaj = mesaj.strip()
+    if not temiz_mesaj:
+        return {"ok": False}
 
-        plan_istegi = f"""
-        {KULLANICI_PROFILI}
-        Bugunun tarihi: {tarih_bilgisi}
-        {gecmis_metin}
-        Kullanicinin yeni sorusu: "{duyulan_soru}"
+    pcm = await metni_pcm_yap(temiz_mesaj)
+    son_pcm_verisi = pcm
+    durum_verisi["id"] += 1
+    durum_verisi["saat"] = simdiki_saat()
+    durum_verisi["baslik"] = "EV SAHIBI MESAJI"
+    durum_verisi["metin"] = tft_metin_temizle(temiz_mesaj)[:90]
+    durum_verisi["ses_var"] = len(pcm) > 0
+    kayit_ekle("ANONS", temiz_mesaj)
+    return {"ok": True, "mesaj": temiz_mesaj}
 
-        Bu soruyu analiz et ve SADECE gecerli bir JSON dondur:
-        {{
-          "arama_gerekli": true veya false,
-          "sorgu_tr": "Guncel bilgi gerekiyorsa tam tarihli/sezonlu Turkce arama sorgusu",
-          "sorgu_en": "Guncel bilgi gerekiyorsa UEFA/Transfermarkt/Wikipedia/kuresel kaynaklar icin tam sezonlu Ingilizce sorgu",
-          "direkt_cevap": "arama_gerekli false ise kullaniciya verilecek net Turkce cevap"
+@app.post("/metin-sor")
+async def metin_sor(soru: str = Form(...)):
+    global son_pcm_verisi
+    temiz_soru = soru.strip()
+    if not temiz_soru:
+        return {"ok": False}
+
+    cevap = gemini_yanit_al(temiz_soru)
+    pcm = await metni_pcm_yap(cevap)
+    son_pcm_verisi = pcm
+    durum_verisi["id"] += 1
+    durum_verisi["saat"] = simdiki_saat()
+    durum_verisi["baslik"] = "AI ASISTAN"
+    durum_verisi["metin"] = tft_metin_temizle(cevap)[:90]
+    durum_verisi["ses_var"] = len(pcm) > 0
+    kayit_ekle("AI", f"{temiz_soru} -> {cevap}")
+    return {"ok": True, "cevap": cevap}
+
+@app.get("/panel", response_class=HTMLResponse)
+def panel_sayfasi():
+    kayit_html = "".join(f"<li>{k}</li>" for k in olay_gecmisi) or "<li>Henuz kayit yok.</li>"
+    return f"""
+    <!DOCTYPE html>
+    <html lang="tr">
+    <head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>Akilli Kapi Zili AI Panel</title>
+      <style>
+        body {{ font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }}
+        .card {{ background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 14px; border: 1px solid #334155; }}
+        h2 {{ margin-top: 0; color: #38bdf8; font-size: 20px; }}
+        h3 {{ margin-top: 0; color: #94a3b8; font-size: 15px; }}
+        input[type=text] {{ width: 100%; box-sizing: border-box; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 15px; margin-bottom: 10px; }}
+        button {{ width: 100%; padding: 12px; border: none; border-radius: 8px; font-size: 15px; font-weight: bold; cursor: pointer; margin-bottom: 8px; }}
+        .btn-blue {{ background: #0284c7; color: #fff; }}
+        .btn-green {{ background: #16a34a; color: #fff; }}
+        .btn-gray {{ background: #334155; color: #e2e8f0; }}
+        ul {{ padding-left: 18px; margin: 0; font-size: 14px; line-height: 1.6; }}
+      </style>
+    </head>
+    <body>
+      <div class="card">
+        <h2>Akilli Kapi Zili Kontrol Paneli</h2>
+        <div><b>Son Durum:</b> {durum_verisi['baslik']} ({durum_verisi['saat']})</div>
+        <div style="color:#cbd5e1; margin-top:4px;">{durum_verisi['metin']}</div>
+      </div>
+
+      <div class="card">
+        <h3>Hizli Sesli Anons Gonder</h3>
+        <button class="btn-gray" onclick="gonder('/anons','mesaj','Hos geldiniz, hemen kapiyi aciyorum.')">Hos geldiniz, hemen kapiyi aciyorum</button>
+        <button class="btn-gray" onclick="gonder('/anons','mesaj','Kargoyu kapinin onune birakabilirsiniz, tesekkurler.')">Kargoyu kapi onune birakin</button>
+        <form onsubmit="event.preventDefault(); gonder('/anons','mesaj',this.mesaj.value); this.reset();">
+          <input type="text" name="mesaj" placeholder="Kapiya sesli okunacak ozel mesaj yazin..." required>
+          <button type="submit" class="btn-blue">Kapi Hoparlorunden Oku</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3>Gemini AI Asistana Sor</h3>
+        <form onsubmit="event.preventDefault(); gonder('/metin-sor','soru',this.soru.value); this.reset();">
+          <input type="text" name="soru" placeholder="Ornek: Kargocuya ne soylemeliyim?" required>
+          <button type="submit" class="btn-green">AI Yanitla ve Kapiya Gonder</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3>Son Olay Kayitlari</h3>
+        <ul>{kayit_html}</ul>
+      </div>
+
+      <script>
+        async function gonder(url, alan, deger) {{
+          const fd = new FormData();
+          fd.append(alan, deger);
+          await fetch(url, {{ method: 'POST', body: fd }});
+          location.reload();
         }}
-        """
-
-        plan_yanit = gemini_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=plan_istegi,
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                response_mime_type="application/json"
-            )
-        )
-        plan = json.loads(plan_yanit.text)
-        print(f"[PLAN]: {plan}")
-
-        if not plan.get("arama_gerekli", False) and plan.get("direkt_cevap"):
-            final_cevap = plan["direkt_cevap"].strip()
-        else:
-            # 3. ADIM: Cift Dilli Canli Arastirma + Akil Yurutme (Thinking Aktif!)
-            sorgu_tr = plan.get("sorgu_tr") or duyulan_soru
-            sorgu_en = plan.get("sorgu_en") or ""
-            kanitlar = web_arastir(sorgu_tr, sorgu_en)
-
-            sentez_istegi = f"""
-            {KULLANICI_PROFILI}
-            Bugunun gercek tarihi: {tarih_bilgisi}
-            {gecmis_metin}
-            Kullanicinin sorusu: "{duyulan_soru}"
-
-            Toplanan canli web kaynaklari:
-            {kanitlar}
-
-            Gorevin:
-            1. Kaynaklardaki tarihleri, turnuva asamalarini (eleme turlari + lig/grup asamasi) ve istatistikleri dikkatlice karsilastir.
-            2. Eski haftalara ait ara sayilari veya tum zamanlar toplamlarini aktif sezonla karistirma.
-            3. Kaynaklarda net bilgi yoksa kesinlikle uydurma, 'Guncel kaynaklarda net bilgi bulamadim Kral' de.
-            4. Markdown veya emoji kullanmadan, dogrudan ve net Turkce cevap ver (en fazla 25 kelime).
-            """
-
-            sentez_yanit = gemini_client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=sentez_istegi,
-                config=types.GenerateContentConfig(temperature=0.1)
-            )
-            final_cevap = (sentez_yanit.text or "Yanit olusturulamadi Kral.").strip()
-
-        # Hafizaya kaydet
-        konusma_gecmisi.append({"soru": duyulan_soru, "cevap": final_cevap})
-        if len(konusma_gecmisi) > 5:
-            konusma_gecmisi.pop(0)
-
-        print(f"[FINAL CEVAP]: {final_cevap}")
-
-        ses_b64 = ""
-        if sesli_yanit:
-            ses_b64 = await metni_sese_cevir_wav(final_cevap)
-
-        return JSONResponse({
-            "basarili": True,
-            "soru": duyulan_soru,
-            "cevap": final_cevap,
-            "ses_b64": ses_b64
-        })
-
-    except Exception as e:
-        print("Sunucu Hatasi:", e)
-        return JSONResponse(
-            status_code=500,
-            content={"basarili": False, "soru": "", "cevap": f"Sunucu hatasi: {str(e)[:60]}", "ses_b64": ""}
-        )
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+      </script>
+    </body>
+    </html>
+    """
