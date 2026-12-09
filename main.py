@@ -250,18 +250,19 @@ def mikrofon_pcm_normalize(ham_pcm: bytes) -> bytes:
         log_ekle("HATA", f"Mikrofon sinyali yok (16-bit tepe={int(tepe)})")
         return ham_pcm
 
-    kazanc = min(40.0, 5500.0 / rms, 28000.0 / tepe)
-    if kazanc <= 1.2:
+    kazanc = min(25.0, HEDEF_RMS / rms)
+    if kazanc <= 1.25:
         return ham_pcm
 
+    L = LIMITER_SEVIYE
     cikti = array.array("h")
     for v in x:
-        y = int(v * kazanc)
+        y = L * math.tanh(v * kazanc / L)
         if y > 32767:
             y = 32767
         elif y < -32767:
             y = -32767
-        cikti.append(y)
+        cikti.append(int(y))
     return cikti.tobytes()
 
 
