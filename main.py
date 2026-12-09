@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
@@ -81,8 +82,8 @@ HEDEF_RMS = 6500.0
 LIMITER_SEVIYE = 30000.0
 VARSAYILAN_SEHIR = ("Gaziantep", 37.0662, 37.3833)
 MODEL_DENEME_SAYISI = 5
-MODEL_ZAMAN_BUTCESI = 45.0
-LLM_ZAMAN_BUTCESI = 35.0
+MODEL_ZAMAN_BUTCESI = 35.0
+LLM_ZAMAN_BUTCESI = 28.0
 
 YASAKLI_MODEL_KELIMELERI = (
     "embedding", "imagen", "veo", "aqa", "tts", "image", "live", "audio",
@@ -141,7 +142,7 @@ durum = {
 son_pcm_veri = b""
 pcm_kilidi = threading.Lock()
 pcm_islem_devam = False
-esp_pcm_limit = 200000
+esp_pcm_limit = 192000
 loglar = []
 sohbet_gecmisi = []
 aktif_modeller_cache = []
@@ -256,7 +257,7 @@ def limit_guncelle(request: Request):
         pass
 
 
-def http_json(url: str, timeout: int = 6):
+def http_json(url: str, timeout: int = 5):
     istek = urllib.request.Request(
         url, headers={"User-Agent": "SentioAI/1.0 (akilli-kapi-zili.onrender.com)"}
     )
@@ -325,8 +326,8 @@ def aramayi_kullandi_mi(yanit) -> bool:
         return False
 
 
-def model_cagir(contents, sistem=None, arama=False, max_token=700,
-                sicaklik=0.2, stt=False, butce=MODEL_ZAMAN_BUTCESI) -> tuple:
+def model_cagir(contents, sistem=None, arama=False, max_token=300,
+                sicaklik=0.1, stt=False, butce=MODEL_ZAMAN_BUTCESI) -> tuple:
     global son_hata_turu, son_arama_kullanildi
     son_hata_turu = ""
     son_arama_kullanildi = False
@@ -352,7 +353,7 @@ def model_cagir(contents, sistem=None, arama=False, max_token=700,
             try:
                 cfg = {
                     "temperature": sicaklik,
-                    "max_output_tokens": max_token if dusunme_kapali else max_token + 1500,
+                    "max_output_tokens": max_token if dusunme_kapali else max_token + 800,
                 }
                 if sistem:
                     cfg["system_instruction"] = sistem
@@ -398,7 +399,7 @@ def model_cagir(contents, sistem=None, arama=False, max_token=700,
                 if any(k in hata for k in ("500", "503", "UNAVAILABLE", "overloaded", "INTERNAL")):
                     son_hata_turu = son_hata_turu or "genel"
                     if deneme == 0:
-                        time.sleep(1.0)
+                        time.sleep(0.5)
                         continue
                     log_ekle("HATA", f"Model mesgul ({model_adi}), siradaki deneniyor")
                     break
@@ -450,7 +451,7 @@ def oa_modelleri(ad: str) -> list:
     bulunan = []
     if s["liste"]:
         try:
-            v = oa_istek(s, "GET", "/models", None, 8)
+            v = oa_istek(s, "GET", "/models", None, 6)
             for m in (v.get("data") or []):
                 mid = str(m.get("id", ""))
                 low = mid.lower()
@@ -497,7 +498,7 @@ def oa_dene(ad: str, mesajlar: list, max_token: int, sicaklik: float,
         if model_bekleme.get(anah, 0) > simdi:
             continue
         try:
-            zaman = min(20.0, max(5.0, bitis - simdi))
+            zaman = min(15.0, max(4.0, bitis - simdi))
             v = oa_istek(s, "POST", "/chat/completions", {
                 "model": model,
                 "messages": mesajlar,
@@ -579,7 +580,7 @@ def groq_stt(wav_veri: bytes) -> tuple:
             },
         )
         try:
-            with urllib.request.urlopen(istek, timeout=25) as r:
+            with urllib.request.urlopen(istek, timeout=15) as r:
                 v = json.loads(r.read().decode("utf-8"))
             metin = metin_temizle(str(v.get("text", "")), stt=True)
             kucuk = kucuk_tr(metin)
@@ -655,7 +656,7 @@ def sehir_bul(soru: str) -> tuple:
                 "https://geocoding-api.open-meteo.com/v1/search?count=3&language=tr&format=json&name="
                 + urllib.parse.quote(aday)
             )
-            veri = http_json(url, 5)
+            veri = http_json(url, 4)
             for s in (veri.get("results") or []):
                 if kucuk_ascii(aday)[:4] == kucuk_ascii(s.get("name", ""))[:4]:
                     return s["name"], float(s["latitude"]), float(s["longitude"])
@@ -672,7 +673,7 @@ def open_meteo_getir(lat: float, lon: float) -> dict:
         "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
         "&timezone=auto&forecast_days=3&wind_speed_unit=kmh"
     )
-    v = http_json(url, 7)
+    v = http_json(url, 5)
     c = v["current"]
     d = v["daily"]
     gunler = []
@@ -721,7 +722,7 @@ def sembol_yazi(kod: str) -> str:
 
 def met_no_getir(lat: float, lon: float) -> dict:
     url = f"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat:.4f}&lon={lon:.4f}"
-    v = http_json(url, 9)
+    v = http_json(url, 6)
     ts = v["properties"]["timeseries"]
     ilk = ts[0]["data"]
     det = ilk["instant"]["details"]
@@ -808,7 +809,7 @@ def hava_ozeti(soru: str) -> str:
     return ""
 
 
-# ==================== WEB ARAMA ====================
+# ==================== WEB ARAMA (PARALEL) ====================
 ARAMA_DURAK = {
     "bana", "söyle", "soyle", "anlat", "acaba", "kaç", "kac", "kim", "ne", "nedir", "nasıl", "nasil",
     "oldu", "bitti", "mı", "mi", "mu", "mü", "ve", "bir", "de", "da", "bu", "şu", "o", "ama", "kadar",
@@ -844,11 +845,11 @@ def haber_ara(sorgu: str) -> str:
         + "&hl=tr&gl=TR&ceid=TR:tr"
     )
     istek = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; SentioAI/1.0)"})
-    with urllib.request.urlopen(istek, timeout=6) as r:
+    with urllib.request.urlopen(istek, timeout=4) as r:
         kok = ET.fromstring(r.read())
 
     ogeler = []
-    for it in list(kok.iter("item"))[:12]:
+    for it in list(kok.iter("item"))[:10]:
         baslik = (it.findtext("title") or "").strip()
         if not baslik:
             continue
@@ -860,7 +861,7 @@ def haber_ara(sorgu: str) -> str:
     ogeler.sort(key=lambda x: x[0] or datetime(1970, 1, 1, tzinfo=TR_TZ), reverse=True)
 
     satirlar = []
-    for dt, baslik in ogeler[:8]:
+    for dt, baslik in ogeler[:6]:
         gun = f"{dt.day} {AYLAR[dt.month]}" if dt else "tarih yok"
         satirlar.append(f"- ({gun}) {baslik}")
     return "\n".join(satirlar)
@@ -873,7 +874,7 @@ def tavily_ara(sorgu: str) -> str:
         "api_key": TAVILY_KEY,
         "query": sorgu,
         "search_depth": "basic",
-        "max_results": 5,
+        "max_results": 4,
         "include_answer": True,
     }).encode("utf-8")
     istek = urllib.request.Request(
@@ -882,14 +883,14 @@ def tavily_ara(sorgu: str) -> str:
         method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "SentioAI/1.0"},
     )
-    with urllib.request.urlopen(istek, timeout=8) as r:
+    with urllib.request.urlopen(istek, timeout=5) as r:
         v = json.loads(r.read().decode("utf-8"))
     satirlar = []
     if v.get("answer"):
-        satirlar.append("- Özet: " + str(v["answer"])[:400])
-    for s in (v.get("results") or [])[:4]:
+        satirlar.append("- Özet: " + str(v["answer"])[:350])
+    for s in (v.get("results") or [])[:3]:
         tarih = str(s.get("published_date") or "")[:16]
-        icerik = str(s.get("content") or "")[:220].replace("\n", " ")
+        icerik = str(s.get("content") or "")[:200].replace("\n", " ")
         satirlar.append(f"- ({tarih or 'tarih yok'}) {s.get('title', '')}: {icerik}")
     return "\n".join(satirlar)
 
@@ -897,20 +898,26 @@ def tavily_ara(sorgu: str) -> str:
 def web_ara(soru: str) -> str:
     sorgu = arama_sorgusu(soru)
     parcalar = []
-    try:
-        t = tavily_ara(sorgu)
-        if t:
-            parcalar.append(t)
-    except Exception as e:
-        log_ekle("HATA", f"Tavily: {str(e)[:80]}")
-    try:
-        h = haber_ara(sorgu)
-        if h:
-            parcalar.append(h)
-    except Exception as e:
-        log_ekle("HATA", f"Haber aramasi: {str(e)[:80]}")
+    with ThreadPoolExecutor(max_workers=2) as havuz:
+        f_tavily = havuz.submit(tavily_ara, sorgu) if TAVILY_KEY else None
+        f_haber = havuz.submit(haber_ara, sorgu)
 
-    sonuc = "\n".join(parcalar)[:2600]
+        if f_tavily is not None:
+            try:
+                t = f_tavily.result(timeout=6)
+                if t:
+                    parcalar.append(t)
+            except Exception as e:
+                log_ekle("HATA", f"Tavily: {str(e)[:80]}")
+
+        try:
+            h = f_haber.result(timeout=5)
+            if h:
+                parcalar.append(h)
+        except Exception as e:
+            log_ekle("HATA", f"Haber aramasi: {str(e)[:80]}")
+
+    sonuc = "\n".join(parcalar)[:2200]
     log_ekle("PANEL", f"Arama: '{ascii_ekran(sorgu)[:60]}' -> {len(sonuc.splitlines())} sonuc")
     return sonuc
 
@@ -956,7 +963,7 @@ def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
             input=mp3_bayt,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=30,
+            timeout=20,
         )
         return proc.stdout
     except Exception as e:
@@ -1009,7 +1016,7 @@ def pcm_fade_out_kirp(pcm: bytes, limit: int) -> bytes:
 
 
 async def edge_mp3(metin: str) -> bytes:
-    iletisim = edge_tts.Communicate(metin, "tr-TR-AhmetNeural", rate="+3%")
+    iletisim = edge_tts.Communicate(metin, "tr-TR-AhmetNeural", rate="+5%")
     tampon = io.BytesIO()
     async for parca in iletisim.stream():
         if parca["type"] == "audio":
@@ -1032,16 +1039,16 @@ async def metni_pcm_yap(metin: str) -> bytes:
     mp3 = b""
     for deneme in range(2):
         try:
-            mp3 = await asyncio.wait_for(edge_mp3(temiz), timeout=30)
+            mp3 = await asyncio.wait_for(edge_mp3(temiz), timeout=20)
             if mp3:
                 break
         except Exception as e:
             log_ekle("HATA", f"edge-tts ({deneme + 1}): {str(e)[:80]}")
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.3)
 
     if not mp3:
         try:
-            mp3 = await asyncio.wait_for(asyncio.to_thread(gtts_mp3, temiz), timeout=30)
+            mp3 = await asyncio.wait_for(asyncio.to_thread(gtts_mp3, temiz), timeout=20)
             log_ekle("PANEL", "gTTS yedek ses motoru kullanildi")
         except Exception as e:
             log_ekle("HATA", f"gTTS: {str(e)[:80]}")
@@ -1101,7 +1108,7 @@ def cevap_uret(soru: str, sistem: str, arama_gerekli: bool) -> tuple:
         baglam = web_ara(soru)
         if baglam:
             sistem += (
-                " Aşağıda internet aramasından gelen sonuçlar var. Yalnızca doğrudan sorunun konusuyla ilgili "
+                " Aşağıda internet aramasından gelen güncel sonuçlar var. Yalnızca doğrudan sorunun konusuyla ilgili "
                 "ve açıkça doğrulanan bilgiyi söyle. Sonuçlarda rakam, isim, gol sayısı veya bonservis bedeli "
                 "açıkça geçmiyorsa kesinlikle uydurma veya başlıkları birleştirerek tahmin yürütme; "
                 "'Arama sonuçlarında bunu net doğrulayamadım' de. "
@@ -1126,7 +1133,7 @@ def cevap_uret(soru: str, sistem: str, arama_gerekli: bool) -> tuple:
             kalan = bitis - time.monotonic()
             gemini_arama = arama_gerekli and not baglam
             m, c = model_cagir(
-                soru, sistem=sistem, arama=gemini_arama, max_token=500,
+                soru, sistem=sistem, arama=gemini_arama, max_token=260,
                 sicaklik=0.1, butce=max(6.0, kalan),
             )
             if c:
@@ -1139,7 +1146,7 @@ def cevap_uret(soru: str, sistem: str, arama_gerekli: bool) -> tuple:
             if not SAGLAYICILAR[ad]["anahtar"]:
                 continue
             denenen += 1
-            m, c = oa_dene(ad, mesajlar, 500, 0.1, bitis, hatalar)
+            m, c = oa_dene(ad, mesajlar, 260, 0.1, bitis, hatalar)
             if c:
                 dogrulandi = (not arama_gerekli) or bool(baglam)
                 son_hata_turu = ""
@@ -1168,7 +1175,7 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
         if client is not None:
             _, soru = model_cagir(
                 [types.Part.from_bytes(data=wav_veri, mime_type="audio/wav"), STT_PROMPT],
-                max_token=250, sicaklik=0.0, stt=True, butce=20.0,
+                max_token=200, sicaklik=0.0, stt=True, butce=15.0,
             )
             soru = soru.strip()
         if not soru:
@@ -1197,7 +1204,7 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
         "Sen Sentio adında samimi, zeki ve doğal konuşan bir akıllı kapı zili ve ev asistanısın. "
         f"Şu anki gerçek tarih ve saat: {tarih_saat_yazisi()} (Türkiye saati, bu bilgi kesindir). "
         "Tarih, gün veya saat sorulursa yalnızca bu bilgiyi kullan. "
-        "Cevabı sesli okunacak şekilde en fazla 2 veya 3 kısa, tam ve akıcı Türkçe cümleyle ver; cümleyi asla yarım bırakma. "
+        "Cevabı sesli okunacak şekilde en fazla 2 kısa, tam ve akıcı Türkçe cümleyle ver; cümleyi asla yarım bırakma. "
         "Emin olmadığın veya arama sonuçlarında açıkça yazmayan hiçbir bilgiyi uydurma. "
         "Asla aşağıda bulabilirsiniz, tablo, tire dizisi, yıldız, diyez, markdown, emoji, parantez veya zaman damgası kullanma. "
         "Sıcaklık için rakam ve derece kelimesini kullan."
