@@ -79,8 +79,8 @@ SAGLAYICI_SIRASI = [
 
 TR_TZ = timezone(timedelta(hours=3))
 SES_ORNEK_HIZI = 16000
-HEDEF_RMS = 6500.0
-LIMITER_SEVIYE = 30000.0
+HEDEF_RMS = 14000.0
+LIMITER_SEVIYE = 31500.0
 VARSAYILAN_SEHIR = ("Gaziantep", 37.0662, 37.3833)
 MODEL_DENEME_SAYISI = 5
 MODEL_ZAMAN_BUTCESI = 35.0
@@ -343,7 +343,6 @@ def son_cumleye_kirp(metin: str) -> str:
     return metin + "."
 
 
-# Cift normalizasyon yapmadan ham 16kHz PCM'e sadece temiz WAV basligi ekler
 def wav_basligi_ekle(ham_veri: bytes) -> bytes:
     if len(ham_veri) > 44 and ham_veri[:4] == b"RIFF":
         return ham_veri
@@ -1076,7 +1075,7 @@ def pcm_isle(pcm: bytes) -> bytes:
     ortalama = sum(a) / n
     x = [v - ortalama for v in a]
     rms = math.sqrt(sum(v * v for v in x) / n) + 1e-6
-    kazanc = min(8.0, HEDEF_RMS / rms)
+    kazanc = min(10.0, HEDEF_RMS / rms)
     L = LIMITER_SEVIYE
 
     giris = min(80, n // 4)
@@ -1681,10 +1680,10 @@ async def sesli_sor(request: Request):
             toplanan = bytearray()
             kalan_limit = esp_pcm_limit
             try:
-                for cumle in cumleler:
+                parcalar = await asyncio.gather(*(metni_pcm_yap(c) for c in cumleler))
+                for parca_pcm in parcalar:
                     if kalan_limit < 1600:
                         break
-                    parca_pcm = await metni_pcm_yap(cumle)
                     if not parca_pcm:
                         continue
                     if len(parca_pcm) > kalan_limit:
