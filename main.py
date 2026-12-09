@@ -39,7 +39,6 @@ GEMINI_API_KEY = anahtar_al("GEMINI_API_KEY", "GOOGLE_API_KEY")
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 TAVILY_KEY = anahtar_al("TAVILY_API_KEY")
 
-# OpenAI uyumlu ucretsiz/ucuz saglayicilar
 SAGLAYICILAR = {
     "groq": {
         "url": "https://api.groq.com/openai/v1",
@@ -78,12 +77,12 @@ SAGLAYICI_SIRASI = [
 
 TR_TZ = timezone(timedelta(hours=3))
 SES_ORNEK_HIZI = 16000
-HEDEF_RMS = 6500.0          # konusma ses seviyesi (yuksek ama temiz)
-LIMITER_SEVIYE = 30000.0    # yumusak limiter tavani
+HEDEF_RMS = 6500.0
+LIMITER_SEVIYE = 30000.0
 VARSAYILAN_SEHIR = ("Gaziantep", 37.0662, 37.3833)
-MODEL_DENEME_SAYISI = 5     # Gemini'de bir istekte en fazla kac model denenir
-MODEL_ZAMAN_BUTCESI = 45.0  # Gemini STT icin varsayilan butce (saniye)
-LLM_ZAMAN_BUTCESI = 35.0    # cevap uretimi icin toplam butce (ESP zaman asimindan kisa)
+MODEL_DENEME_SAYISI = 5
+MODEL_ZAMAN_BUTCESI = 45.0
+LLM_ZAMAN_BUTCESI = 35.0
 
 YASAKLI_MODEL_KELIMELERI = (
     "embedding", "imagen", "veo", "aqa", "tts", "image", "live", "audio",
@@ -99,8 +98,10 @@ OA_YASAKLI = (
 )
 
 GUNLER = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
-AYLAR = ["", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
-         "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"]
+AYLAR = [
+    "", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
+    "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
+]
 
 HAVA_KODLARI = {
     0: "açık", 1: "genellikle açık", 2: "parçalı bulutlu", 3: "kapalı",
@@ -115,17 +116,17 @@ HAVA_KODLARI = {
     95: "gök gürültülü fırtınalı", 96: "dolulu fırtınalı", 99: "şiddetli dolulu fırtınalı",
 }
 
-# Sik sorulan sehirler: geocoding istegi atmadan dogrudan koordinat
 BILINEN_SEHIRLER = {
     "Gaziantep": (37.0662, 37.3833), "İstanbul": (41.0082, 28.9784), "Ankara": (39.9334, 32.8597),
     "İzmir": (38.4237, 27.1428), "Bursa": (40.1885, 29.0610), "Antalya": (36.8969, 30.7133),
     "Adana": (37.0000, 35.3213), "Konya": (37.8746, 32.4932), "Kayseri": (38.7312, 35.4787),
     "Şanlıurfa": (37.1591, 38.7969), "Diyarbakır": (37.9144, 40.2306), "Mersin": (36.8121, 34.6415),
-    "Hatay": (36.4018, 36.3498), "Kahramanmaraş": (37.5858, 36.9371), "Malatya": (38.3552, 38.3095),
-    "Trabzon": (41.0027, 39.7168), "Samsun": (41.2867, 36.3300), "Eskişehir": (39.7767, 30.5206),
-    "Erzurum": (39.9055, 41.2658), "Adıyaman": (37.7648, 38.2786), "Kilis": (36.7184, 37.1212),
-    "Osmaniye": (37.0746, 36.2478), "Muğla": (37.2153, 28.3636), "Denizli": (37.7765, 29.0864),
-    "Batman": (37.8812, 41.1351), "Mardin": (37.3212, 40.7245), "Bodrum": (37.0344, 27.4305),
+    "Hatay": (36.4018, 36.3498), "Reyhanlı": (36.2683, 36.5672), "Kahramanmaraş": (37.5858, 36.9371),
+    "Malatya": (38.3552, 38.3095), "Trabzon": (41.0027, 39.7168), "Samsun": (41.2867, 36.3300),
+    "Eskişehir": (39.7767, 30.5206), "Erzurum": (39.9055, 41.2658), "Adıyaman": (37.7648, 38.2786),
+    "Kilis": (36.7184, 37.1212), "Osmaniye": (37.0746, 36.2478), "Muğla": (37.2153, 28.3636),
+    "Denizli": (37.7765, 29.0864), "Batman": (37.8812, 41.1351), "Mardin": (37.3212, 40.7245),
+    "Bodrum": (37.0344, 27.4305),
 }
 
 # ==================== DURUM ====================
@@ -140,19 +141,19 @@ durum = {
 son_pcm_veri = b""
 pcm_kilidi = threading.Lock()
 pcm_islem_devam = False
-esp_pcm_limit = 200000          # ESP'nin bildirdigi tampon kapasitesi (bayt)
+esp_pcm_limit = 200000
 loglar = []
 sohbet_gecmisi = []
 aktif_modeller_cache = []
 cache_zamani = 0.0
-model_bekleme = {}              # model adi -> kota cooldown bitis zamani
-olu_modeller = set()            # 404 veren (kapanmis) modeller, kalici atlanir
-saglayici_bekleme = {}          # saglayici -> anahtar hatasi cooldown bitisi
-oa_model_cache = {}             # saglayici -> (zaman, model listesi)
-hava_cache = {}                 # sehir -> (zaman, ozet metni)
+model_bekleme = {}
+olu_modeller = set()
+saglayici_bekleme = {}
+oa_model_cache = {}
+hava_cache = {}
 son_hata_turu = ""
-son_arama_kullanildi = False    # Gemini'de Google aramasi gercekten calisti mi
-son_sorgu = (0.0, "")           # (zaman, arama sorgusu): takip sorulari icin
+son_arama_kullanildi = False
+son_sorgu = (0.0, "")
 
 DUYAMADIM = "Seni duyamadım, tuşa basılı tutup biraz daha yüksek sesle konuşur musun?"
 
@@ -181,7 +182,6 @@ def log_ekle(tur: str, mesaj: str):
 
 
 def ascii_ekran(metin: str) -> str:
-    """ESP32 ekran fontu Turkce karakter cizemez."""
     cevrim = str.maketrans("çğıöşüÇĞİÖŞÜâîûÂÎÛ", "cgiosuCGIOSUaiuAIU")
     return str(metin).translate(cevrim).encode("ascii", "ignore").decode("ascii")
 
@@ -202,9 +202,8 @@ def metin_temizle(metin: str, stt: bool = False) -> str:
     t = re.sub(r"https?://\S+|www\.\S+", " ", t)
     t = re.sub(r"\[[^\]]*\]|\{[^}]*\}|<[^>]*>", " ", t)
     if stt:
-        # ses transkriptindeki zaman damgalari: 00:04, 1:23:45 ...
         t = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?\b", " ", t)
-    t = re.sub(r"\b0\d{3}\b", " ", t)                      # 0004 gibi etiketler
+    t = re.sub(r"\b0\d{3}\b", " ", t)
     t = re.sub(r"^\s*Sentio\s*:\s*", "", t, flags=re.I)
     t = t.replace("°C", " derece").replace("°", " derece")
     t = re.sub(r"%\s*(\d+)", r"yüzde \1", t)
@@ -212,7 +211,7 @@ def metin_temizle(metin: str, stt: bool = False) -> str:
     t = re.sub(r"\bkm\s*/\s*(?:sa|h|s)\b", " kilometre", t, flags=re.I)
     t = re.sub(r"(?<![\w])-(\d)", r"eksi \1", t)
     t = re.sub(r"[*_#~>|\\^=+/()]", " ", t)
-    t = re.sub(r"[^\w\s.,!?:;'\"\-]", " ", t)               # emoji ve ozel karakterler
+    t = re.sub(r"[^\w\s.,!?:;'\"\-]", " ", t)
     t = t.replace("_", " ")
     t = re.sub(r"([.!?]){2,}", r"\1", t)
     t = re.sub(r"\s+([.,!?:;])", r"\1", t)
@@ -323,7 +322,6 @@ def aramayi_kullandi_mi(yanit) -> bool:
 
 def model_cagir(contents, sistem=None, arama=False, max_token=700,
                 sicaklik=0.5, stt=False, butce=MODEL_ZAMAN_BUTCESI) -> tuple:
-    """Gemini cagrisi. (model_adi, temiz_metin) dondurur. Basarisizsa ('', '')."""
     global son_hata_turu, son_arama_kullanildi
     son_hata_turu = ""
     son_arama_kullanildi = False
@@ -335,10 +333,8 @@ def model_cagir(contents, sistem=None, arama=False, max_token=700,
     modeller = [m for m in modelleri_listele() if m not in olu_modeller]
     sira = [m for m in modeller if model_bekleme.get(m, 0) <= baslangic]
     if not sira:
-        # hepsi dinleniyorsa en erken bitecek olani dene
         sira = sorted(modeller, key=lambda m: model_bekleme.get(m, 0))[:2]
     if arama:
-        # arama gerektiren sorularda buyuk flash modeller once (lite modeller aramada zayif)
         sira = sorted(sira, key=lambda m: 1 if "lite" in m.lower() else 0)
 
     for model_adi in sira[:MODEL_DENEME_SAYISI]:
@@ -407,7 +403,7 @@ def model_cagir(contents, sistem=None, arama=False, max_token=700,
     return "", ""
 
 
-# ==================== OPENAI UYUMLU SAGLAYICILAR (Groq, Cerebras, Mistral, OpenRouter) ====================
+# ==================== OPENAI UYUMLU SAGLAYICILAR ====================
 def oa_istek(s: dict, yontem: str, yol: str, govde, zaman: float):
     veri = json.dumps(govde).encode("utf-8") if govde is not None else None
     istek = urllib.request.Request(
@@ -428,8 +424,10 @@ def oa_istek(s: dict, yontem: str, yol: str, govde, zaman: float):
 def oa_model_anahtari(ad: str):
     low = ad.lower()
     puan = 9
-    for i, k in enumerate(("llama-3.3-70b", "llama-3.1-70b", "llama-4", "gemma", "mistral-small",
-                           "llama-3.1-8b", "llama3.1-8b", "qwen", "gpt-oss")):
+    for i, k in enumerate((
+        "llama-3.3-70b", "llama-3.1-70b", "llama-4", "gemma", "mistral-small",
+        "llama-3.1-8b", "llama3.1-8b", "qwen", "gpt-oss",
+    )):
         if k in low:
             puan = i
             break
@@ -540,7 +538,6 @@ WHISPER_HALUSINASYON = (
 
 
 def groq_stt(wav_veri: bytes) -> tuple:
-    """(metin, durum). durum: ok | bos | hata | yok"""
     s = SAGLAYICILAR["groq"]
     if not s["anahtar"] or saglayici_bekleme.get("groq", 0) > time.monotonic():
         return "", "yok"
@@ -604,17 +601,16 @@ def groq_stt(wav_veri: bytes) -> tuple:
     return "", ("hata" if hata_var else "yok")
 
 
-# ==================== HAVA DURUMU (Open-Meteo -> MET Norway yedek) ====================
+# ==================== HAVA DURUMU ====================
 HAVA_REGEX = re.compile(
     r"(hava|sıcaklık|sicaklik|derece|yağmur|yagmur|yağış|yagis|rüzgar|ruzgar|"
     r"şemsiye|semsiye|nem|mont|soğuk|soguk|sıcak|sicak)",
 )
-# Aramaya gerek olmayan basit sorular: saat/tarih, selamlasma, sohbet, yaraticilik
 BASIT_REGEX = re.compile(
     r"(saat kaç|saat kac|günlerden ne|gunlerden ne|bugün ayın|bugun ayin|hangi gün|hangi gun|"
     r"tarih|merhaba|selam|nasılsın|nasilsin|teşekkür|tesekkur|sağ ol|sag ol|günaydın|gunaydin|"
     r"iyi geceler|adın ne|adin ne|kimsin|sen kimsin|fıkra|fikra|hikaye|masal|şiir|siir|espri|şaka|saka|"
-    r"şarkı söyle|sarki soyle|bilmece)",
+    r"şarkı söyle|sarki soyle|bilmece|adım ne|adim ne|beni tanıyor|beni taniyor)",
 )
 SEHIR_YOK_SOZLER = {
     "hava", "bugün", "bugun", "yarın", "yarin", "şu", "bu", "bana", "sentio", "acaba",
@@ -632,13 +628,11 @@ def basit_soru_mu(soru: str) -> bool:
 
 
 def sehir_bul(soru: str) -> tuple:
-    # 1) bilinen sehirler (internet istegi yok)
     duz = kucuk_ascii(soru)
     for ad, (lat, lon) in BILINEN_SEHIRLER.items():
         if re.search(r"(?<![a-z])" + re.escape(kucuk_ascii(ad)), duz):
             return ad, lat, lon
 
-    # 2) buyuk harfle baslayan kelimeleri geocoding ile dene
     adaylar = []
     for k in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]+", soru):
         if len(k) < 3 or not k[0].isupper():
@@ -652,8 +646,10 @@ def sehir_bul(soru: str) -> tuple:
 
     for aday in adaylar[:3]:
         try:
-            url = ("https://geocoding-api.open-meteo.com/v1/search?count=3&language=tr&format=json&name="
-                   + urllib.parse.quote(aday))
+            url = (
+                "https://geocoding-api.open-meteo.com/v1/search?count=3&language=tr&format=json&name="
+                + urllib.parse.quote(aday)
+            )
             veri = http_json(url, 5)
             for s in (veri.get("results") or []):
                 if kucuk_ascii(aday)[:4] == kucuk_ascii(s.get("name", ""))[:4]:
@@ -724,8 +720,11 @@ def met_no_getir(lat: float, lon: float) -> dict:
     ts = v["properties"]["timeseries"]
     ilk = ts[0]["data"]
     det = ilk["instant"]["details"]
-    sembol = ((ilk.get("next_1_hours") or ilk.get("next_6_hours") or {})
-              .get("summary", {}).get("symbol_code", ""))
+    sembol = (
+        (ilk.get("next_1_hours") or ilk.get("next_6_hours") or {})
+        .get("summary", {})
+        .get("symbol_code", "")
+    )
 
     gunluk = {}
     for e in ts:
@@ -766,8 +765,10 @@ def hava_metni_yaz(isim: str, h: dict) -> str:
     def gun(i, etiket):
         g = h["gunler"][i]
         yagis = f", yağış ihtimali yüzde {g['yagis']}" if g["yagis"] is not None else ""
-        return (f"{etiket}: {g['durum']}, en yüksek {g['en_yuksek']} derece, "
-                f"en düşük {g['en_dusuk']} derece{yagis}.")
+        return (
+            f"{etiket}: {g['durum']}, en yüksek {g['en_yuksek']} derece, "
+            f"en düşük {g['en_dusuk']} derece{yagis}."
+        )
 
     return (
         f"{isim} için canlı hava verisi ({h['kaynak']}, saat {tr_saat()}): "
@@ -802,7 +803,7 @@ def hava_ozeti(soru: str) -> str:
     return ""
 
 
-# ==================== WEB ARAMA (Tavily + Google News RSS) ====================
+# ==================== WEB ARAMA ====================
 ARAMA_DURAK = {
     "bana", "söyle", "soyle", "anlat", "acaba", "kaç", "kac", "kim", "ne", "nedir", "nasıl", "nasil",
     "oldu", "bitti", "mı", "mi", "mu", "mü", "ve", "bir", "de", "da", "bu", "şu", "o", "ama", "kadar",
@@ -816,7 +817,12 @@ def arama_sorgusu(soru: str) -> str:
     global son_sorgu
     k = kucuk_tr(soru)
     k = re.sub(r"[^\w\s]", " ", k)
-    k = k.replace("yönetti", "hakem").replace("yonetti", "hakem").replace("kaç kaç", "skor").replace("kac kac", "skor")
+    k = (
+        k.replace("yönetti", "hakem")
+        .replace("yonetti", "hakem")
+        .replace("kaç kaç", "skor")
+        .replace("kac kac", "skor")
+    )
     kelimeler = [w for w in k.split() if w not in ARAMA_DURAK]
 
     zaman, onceki = son_sorgu
@@ -831,8 +837,11 @@ def arama_sorgusu(soru: str) -> str:
 
 
 def haber_ara(sorgu: str) -> str:
-    url = ("https://news.google.com/rss/search?q=" + urllib.parse.quote(sorgu)
-           + "&hl=tr&gl=TR&ceid=TR:tr")
+    url = (
+        "https://news.google.com/rss/search?q="
+        + urllib.parse.quote(sorgu)
+        + "&hl=tr&gl=TR&ceid=TR:tr"
+    )
     istek = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; SentioAI/1.0)"})
     with urllib.request.urlopen(istek, timeout=6) as r:
         kok = ET.fromstring(r.read())
@@ -867,7 +876,9 @@ def tavily_ara(sorgu: str) -> str:
         "include_answer": True,
     }).encode("utf-8")
     istek = urllib.request.Request(
-        "https://api.tavily.com/search", data=govde, method="POST",
+        "https://api.tavily.com/search",
+        data=govde,
+        method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "SentioAI/1.0"},
     )
     with urllib.request.urlopen(istek, timeout=8) as r:
@@ -903,9 +914,8 @@ def web_ara(soru: str) -> str:
     return sonuc
 
 
-# ==================== SES URETIMI (TTS -> 16 kHz mono PCM) ====================
+# ==================== SES URETIMI ====================
 def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
-    # 1) miniaudio (saf wheel, ffmpeg gerektirmez)
     try:
         import miniaudio
         dec = miniaudio.decode(
@@ -920,7 +930,6 @@ def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
     except Exception as e:
         log_ekle("HATA", f"miniaudio cozemedi: {str(e)[:80]}")
 
-    # 2) PyAV
     try:
         import av
         giris = av.open(io.BytesIO(mp3_bayt), format="mp3")
@@ -937,12 +946,16 @@ def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
     except Exception as e:
         log_ekle("HATA", f"av cozemedi: {str(e)[:80]}")
 
-    # 3) ffmpeg
     try:
         proc = subprocess.run(
-            ["ffmpeg", "-loglevel", "quiet", "-i", "pipe:0", "-f", "s16le",
-             "-acodec", "pcm_s16le", "-ar", str(SES_ORNEK_HIZI), "-ac", "1", "pipe:1"],
-            input=mp3_bayt, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+            [
+                "ffmpeg", "-loglevel", "quiet", "-i", "pipe:0", "-f", "s16le",
+                "-acodec", "pcm_s16le", "-ar", str(SES_ORNEK_HIZI), "-ac", "1", "pipe:1",
+            ],
+            input=mp3_bayt,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
         )
         return proc.stdout
     except Exception as e:
@@ -951,7 +964,6 @@ def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
 
 
 def pcm_isle(pcm: bytes) -> bytes:
-    """DC temizle, RMS normalize et, yumusak limiter, fade, sonuna sessizlik ekle."""
     if len(pcm) < 1600:
         return b""
     a = array.array("h")
@@ -968,7 +980,7 @@ def pcm_isle(pcm: bytes) -> bytes:
 
     cikti = array.array("h")
     for i, v in enumerate(x):
-        y = L * math.tanh(v * kazanc / L)      # kirpmadan yumusak sinir
+        y = L * math.tanh(v * kazanc / L)
         if giris > 0 and i < giris:
             y *= i / giris
         if cikis > 0 and i >= n - cikis:
@@ -1039,7 +1051,6 @@ async def metni_pcm_yap(metin: str) -> bytes:
 
 
 async def sesi_uret(metin: str, limit: int) -> tuple:
-    """ESP tamponuna sigan PCM uretir. Sigmazsa son cumleleri atip yeniden seslendirir."""
     kullanilan = metin_temizle(metin)
     pcm = b""
     for _ in range(4):
@@ -1080,7 +1091,6 @@ def anahtarli_saglayicilar() -> list:
 
 
 def cevap_uret(soru: str, sistem: str, arama_gerekli: bool) -> tuple:
-    """(model_adi, cevap, dogrulandi). Basarisizsa ('', '', False)."""
     global son_hata_turu, son_arama_kullanildi
     bitis = time.monotonic() + LLM_ZAMAN_BUTCESI
     hatalar = set()
@@ -1115,8 +1125,10 @@ def cevap_uret(soru: str, sistem: str, arama_gerekli: bool) -> tuple:
             denenen += 1
             kalan = bitis - time.monotonic()
             gemini_arama = arama_gerekli and not baglam
-            m, c = model_cagir(soru, sistem=sistem, arama=gemini_arama, max_token=500,
-                               sicaklik=0.3, butce=max(6.0, kalan))
+            m, c = model_cagir(
+                soru, sistem=sistem, arama=gemini_arama, max_token=500,
+                sicaklik=0.3, butce=max(6.0, kalan),
+            )
             if c:
                 dogrulandi = (not arama_gerekli) or bool(baglam) or son_arama_kullanildi
                 son_hata_turu = ""
@@ -1148,7 +1160,6 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
     global son_hata_turu
     son_hata_turu = ""
 
-    # 1) Ses -> metin: once Groq Whisper (Gemini kotasini harcamaz), olmazsa Gemini
     soru, stt_durum = groq_stt(wav_veri)
     if not soru and stt_durum == "bos":
         return "stt", DUYAMADIM
@@ -1173,7 +1184,6 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
 
     log_ekle("SORU", soru)
 
-    # 2) Sistem komutu: tarih/saat + (varsa) canli hava verisi
     hava = ""
     hava_mi = hava_sorusu_mu(soru)
     if hava_mi:
@@ -1192,20 +1202,22 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
         "Sıcaklık için rakam ve derece kelimesini kullan."
     )
     if hava:
-        sistem += (" Aşağıdaki canlı hava verisi gerçektir. Hava sorusunu yalnızca bu veriye dayanarak "
-                   "cevapla, kendi tahminini ekleme. Kullanıcı ilerleyen günleri sorarsa bugün, yarın ve "
-                   "öbür gün bilgisini ver. VERI: " + hava)
+        sistem += (
+            " Aşağıdaki canlı hava verisi gerçektir. Hava sorusunu yalnızca bu veriye dayanarak "
+            "cevapla, kendi tahminini ekleme. Kullanıcı ilerleyen günleri sorarsa bugün, yarın ve "
+            "öbür gün bilgisini ver. VERI: " + hava
+        )
     elif hava_mi:
-        sistem += (" Hava verisi alınamadı. Tahmin yürütme, hava durumuna şu an ulaşamadığını "
-                   "kısaca söyle ve biraz sonra tekrar sormasını öner.")
+        sistem += (
+            " Hava verisi alınamadı. Tahmin yürütme, hava durumuna şu an ulaşamadığını "
+            "kısaca söyle ve biraz sonra tekrar sormasını öner."
+        )
     sistem += gecmis
 
-    # 3) Cevap: saat/tarih, selamlasma ve hava disindaki sorularda web aramasi
     arama = (not hava_mi) and (not basit_soru_mu(soru))
     model_adi, cevap, dogrulandi = cevap_uret(soru, sistem, arama)
 
     if cevap:
-        # Dogrulanmamis olasi uydurma cevaplar gecmisi bozmasin
         if dogrulandi:
             sohbet_gecmisi.append(f"Kullanıcı: {soru[:160]} -> Sentio: {cevap[:200]}")
         else:
@@ -1220,8 +1232,12 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
 # ==================== UYGULAMA ====================
 def on_isinma():
     sag = anahtarli_saglayicilar()
-    log_ekle("PANEL", "Saglayicilar: " + (", ".join(sag) if sag else "HICBIR ANAHTAR YOK")
-             + (" | arama: Tavily+Haber" if TAVILY_KEY else " | arama: Haber"))
+    log_ekle(
+        "PANEL",
+        "Saglayicilar: "
+        + (", ".join(sag) if sag else "HICBIR ANAHTAR YOK")
+        + (" | arama: Tavily+Haber" if TAVILY_KEY else " | arama: Haber"),
+    )
     for ad in SAGLAYICI_SIRASI:
         if ad in SAGLAYICILAR and SAGLAYICILAR[ad]["anahtar"]:
             try:
@@ -1434,7 +1450,6 @@ async def loglari_getir():
 @app.get("/ses-pcm")
 async def ses_pcm_getir(request: Request):
     limit_guncelle(request)
-    # /sesli-sor hala calisiyorsa (ESP zaman asimina ugradiysa) bitmesini bekle
     for _ in range(80):
         if not pcm_islem_devam:
             break
@@ -1534,7 +1549,7 @@ async def panel_mesaj(request: Request):
     durum["ifade"] = ifade
     durum["metin"] = ascii_ekran(metin)[:60] if metin else "BOOT basili tut: Konus"
     durum["ses_var"] = ses_var
-    durum["id"] += 1                      # id en son artar: ESP tum alanlari tutarli gorur
+    durum["id"] += 1
     log_ekle("PANEL", f"[{ifade}] {metin}")
     return JSONResponse({"ok": True, "ses": ses_var})
 
