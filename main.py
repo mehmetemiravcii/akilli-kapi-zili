@@ -203,6 +203,8 @@ def metin_temizle(metin: str, stt: bool = False) -> str:
     t = re.sub(r"\[[^\]]*\]|\{[^}]*\}|<[^>]*>", " ", t)
     if stt:
         t = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?\b", " ", t)
+        t = re.sub(r"\bkavalt[ıi]\s+saray[ıi]\b", "Galatasaray", t, flags=re.I)
+        t = re.sub(r"\bmazi\s+(?:kim|nasıl|nasil)\b", "maçı kim", t, flags=re.I)
     t = re.sub(r"\b0\d{3}\b", " ", t)
     t = re.sub(r"^\s*Sentio\s*:\s*", "", t, flags=re.I)
     t = t.replace("°C", " derece").replace("°", " derece")
@@ -813,7 +815,7 @@ ARAMA_DURAK = {
     "peki", "lütfen", "lutfen", "sentio", "var", "hakkında", "hakkinda", "biliyor", "musun", "misin",
     "bilir", "söylemedin", "soylemedin", "anlattın", "anlattin", "sen", "ben", "benim", "için", "icin",
     "ile", "yaşandı", "yasandi", "neler", "geçtiğimiz", "gectigimiz", "son", "oynanan", "dervisi",
-    "derbisi", "gitti",
+    "derbisi", "gitti", "maçı", "maci", "mazi",
 }
 
 
@@ -831,9 +833,9 @@ def arama_sorgusu(soru: str) -> str:
 
     zaman, onceki = son_sorgu
     takip = bool(re.search(r"\b(peki|bir de|onun|bunun|aynı|ayni)\b", k))
-    if onceki and time.monotonic() - zaman < 300 and (len(kelimeler) <= 5 or takip):
-        onceki_k = onceki.split()
-        kelimeler = (onceki_k + [w for w in kelimeler if w not in onceki_k])[:12]
+    if onceki and time.monotonic() - zaman < 90 and takip:
+        onceki_k = [w for w in onceki.split() if w not in ("hakem", "skor", "mac", "sonucu")]
+        kelimeler = (onceki_k + [w for w in kelimeler if w not in onceki_k])[:10]
 
     sorgu = " ".join(kelimeler).strip() or soru
     son_sorgu = (time.monotonic(), sorgu)
