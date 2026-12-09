@@ -142,7 +142,7 @@ durum = {
 son_pcm_veri = b""
 pcm_kilidi = threading.Lock()
 pcm_islem_devam = False
-esp_pcm_limit = 192000
+esp_pcm_limit = 320000
 loglar = []
 sohbet_gecmisi = []
 aktif_modeller_cache = []
@@ -247,7 +247,7 @@ def mikrofon_pcm_normalize(ham_pcm: bytes) -> bytes:
     rms = math.sqrt(sum(v * v for v in x) / n) + 1e-6
 
     if tepe < 12:
-        log_ekle("HATA", f"Mikrofon sinyali yok (tepe={int(tepe)}) - INMP441 kablolarini kontrol et")
+        log_ekle("HATA", f"Mikrofon sinyali yok (16-bit tepe={int(tepe)})")
         return ham_pcm
 
     kazanc = min(40.0, 5500.0 / rms, 28000.0 / tepe)
@@ -1507,7 +1507,10 @@ async def ses_pcm_getir(request: Request):
 async def sesli_sor(request: Request):
     global son_pcm_veri, pcm_islem_devam
     limit_guncelle(request)
+    mic_peak = request.headers.get("x-mic-peak", "?")
     ham_ses = await request.body()
+    log_ekle("PANEL", f"Ses alindi: {len(ham_ses)} bayt | Mic ham tepe: {mic_peak}")
+
     if len(ham_ses) < 1000:
         log_ekle("HATA", f"Gecersiz ses verisi ({len(ham_ses)} bayt)")
         return Response(status_code=400)
