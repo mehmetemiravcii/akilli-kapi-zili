@@ -94,7 +94,7 @@ YEDEK_MODELLER = [
 ]
 OA_YASAKLI = (
     "whisper", "guard", "tts", "playai", "orpheus", "embed", "moderation", "safeguard",
-    "vision", "image", "rerank", "ocr", "transcribe", "audio",
+    "vision", "image", "rerank", "ocr", "transcribe", "audio", "allam",
 )
 
 GUNLER = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
@@ -210,6 +210,7 @@ def metin_temizle(metin: str, stt: bool = False) -> str:
     t = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", r"yüzde \1", t)
     t = re.sub(r"\bkm\s*/\s*(?:sa|h|s)\b", " kilometre", t, flags=re.I)
     t = re.sub(r"(?<![\w])-(\d)", r"eksi \1", t)
+    t = re.sub(r"-{2,}", " ", t)
     t = re.sub(r"[*_#~>|\\^=+/()]", " ", t)
     t = re.sub(r"[^\w\s.,!?:;'\"\-]", " ", t)
     t = t.replace("_", " ")
@@ -220,8 +221,10 @@ def metin_temizle(metin: str, stt: bool = False) -> str:
 
 
 def son_cumleye_kirp(metin: str) -> str:
-    metin = metin.strip()
-    if not metin or metin[-1] in ".!?":
+    metin = metin.strip(" -'\"")
+    if not metin:
+        return ""
+    if metin[-1] in ".!?":
         return metin
     idx = max(metin.rfind("."), metin.rfind("!"), metin.rfind("?"))
     if idx >= 20:
@@ -461,7 +464,7 @@ def oa_modelleri(ad: str) -> list:
 
     sirali = sorted(set(bulunan), key=oa_model_anahtari)
     if not sirali:
-        sirali = list(s["yedek"])
+        sirali = [m for m in s["yedek"] if not any(k in m.lower() for k in OA_YASAKLI)]
     sirali = [m for m in sirali if f"{ad}:{m}" not in olu_modeller][:4]
     oa_model_cache[ad] = (simdi, sirali)
     if sirali:
@@ -809,7 +812,8 @@ ARAMA_DURAK = {
     "oldu", "bitti", "mı", "mi", "mu", "mü", "ve", "bir", "de", "da", "bu", "şu", "o", "ama", "kadar",
     "peki", "lütfen", "lutfen", "sentio", "var", "hakkında", "hakkinda", "biliyor", "musun", "misin",
     "bilir", "söylemedin", "soylemedin", "anlattın", "anlattin", "sen", "ben", "benim", "için", "icin",
-    "ile", "yaşandı", "yasandi", "neler", "geçtiğimiz", "gectigimiz",
+    "ile", "yaşandı", "yasandi", "neler", "geçtiğimiz", "gectigimiz", "son", "oynanan", "dervisi",
+    "derbisi", "gitti",
 }
 
 
@@ -820,8 +824,8 @@ def arama_sorgusu(soru: str) -> str:
     k = (
         k.replace("yönetti", "hakem")
         .replace("yonetti", "hakem")
-        .replace("kaç kaç", "skor")
-        .replace("kac kac", "skor")
+        .replace("kaç kaç", "mac sonucu skor")
+        .replace("kac kac", "mac sonucu skor")
     )
     kelimeler = [w for w in k.split() if w not in ARAMA_DURAK]
 
@@ -1197,8 +1201,8 @@ def gemini_ses_yanit(wav_veri: bytes) -> tuple:
         "Sen Sentio adında samimi, zeki ve doğal konuşan bir akıllı kapı zili ve ev asistanısın. "
         f"Şu anki gerçek tarih ve saat: {tarih_saat_yazisi()} (Türkiye saati, bu bilgi kesindir). "
         "Tarih, gün veya saat sorulursa yalnızca bu bilgiyi kullan. "
-        "Cevabı en fazla 2 veya 3 kısa, tam ve akıcı Türkçe cümleyle ver; cümleyi asla yarım bırakma. "
-        "Yıldız, diyez, markdown, emoji, parantez, köşeli parantez ve zaman damgası kullanma. "
+        "Cevabı sesli okunacak şekilde en fazla 2 veya 3 kısa, tam ve akıcı Türkçe cümleyle ver; cümleyi asla yarım bırakma. "
+        "Asla aşağıda bulabilirsiniz, tablo, tire dizisi, yıldız, diyez, markdown, emoji, parantez veya zaman damgası kullanma. "
         "Sıcaklık için rakam ve derece kelimesini kullan."
     )
     if hava:
