@@ -87,11 +87,15 @@ SAGLAYICILAR = {
         ],
     },
 }
-SAGLAYICI_SIRASI = [
+
+_ham_sira = [
     x.strip().lower()
-    for x in (os.environ.get("SAGLAYICI_SIRASI") or "groq,cerebras,mistral,openrouter,gemini").split(",")
+    for x in (os.environ.get("SAGLAYICI_SIRASI") or "gemini,groq,cerebras,mistral,openrouter").split(",")
     if x.strip()
 ]
+if "gemini" in _ham_sira:
+    _ham_sira.remove("gemini")
+SAGLAYICI_SIRASI = ["gemini"] + _ham_sira
 
 TR_TZ = timezone(timedelta(hours=3))
 SES_ORNEK_HIZI = 16000
@@ -1207,9 +1211,12 @@ def yedek_mesaj() -> str:
 
 
 def anahtarli_saglayicilar() -> list:
-    liste = [ad for ad in SAGLAYICI_SIRASI if ad in SAGLAYICILAR and SAGLAYICILAR[ad]["anahtar"]]
-    if "gemini" in SAGLAYICI_SIRASI and client is not None:
-        liste.append("gemini")
+    liste = []
+    for ad in SAGLAYICI_SIRASI:
+        if ad == "gemini" and client is not None:
+            liste.append("gemini")
+        elif ad in SAGLAYICILAR and SAGLAYICILAR[ad]["anahtar"]:
+            liste.append(ad)
     return liste
 
 
@@ -1365,17 +1372,17 @@ def on_isinma():
         + (", ".join(sag) if sag else "HICBIR ANAHTAR YOK")
         + (" | arama: Tavily+Haber" if TAVILY_KEY else " | arama: Haber"),
     )
+    if client is not None:
+        try:
+            modelleri_listele()
+        except Exception as e:
+            log_ekle("HATA", f"Gemini isinma: {str(e)[:80]}")
     for ad in SAGLAYICI_SIRASI:
         if ad in SAGLAYICILAR and SAGLAYICILAR[ad]["anahtar"]:
             try:
                 oa_modelleri(ad)
             except Exception as e:
                 log_ekle("HATA", f"{ad} isinma: {str(e)[:80]}")
-    if client is not None:
-        try:
-            modelleri_listele()
-        except Exception as e:
-            log_ekle("HATA", f"Gemini isinma: {str(e)[:80]}")
 
 
 async def uyanik_tut():
