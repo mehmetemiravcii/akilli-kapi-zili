@@ -20,11 +20,27 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 
+import numpy as np
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 import edge_tts
 from google import genai
 from google.genai import types
+
+try:
+    from gtts import gTTS
+except Exception:
+    gTTS = None
+
+try:
+    import miniaudio
+except Exception:
+    miniaudio = None
+
+try:
+    import av
+except Exception:
+    av = None
 
 
 # ==================== AYARLAR ====================
@@ -1017,37 +1033,44 @@ def web_ara(soru: str) -> str:
     return sonuc
 
 
-# ==================== SES URETIMI ====================
+# ==================== SES URETIMI (miniaudio / av + numpy / ffmpeg) ====================
 def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
-    try:
-        import miniaudio
-        dec = miniaudio.decode(
-            mp3_bayt,
-            output_format=miniaudio.SampleFormat.SIGNED16,
-            nchannels=1,
-            sample_rate=SES_ORNEK_HIZI,
-        )
-        pcm = dec.samples.tobytes()
-        if pcm:
-            return pcm
-    except Exception as e:
-        log_ekle("HATA", f"miniaudio cozemedi: {str(e)[:80]}")
+    if miniaudio is not None:
+        try:
+            dec = miniaudio.decode(
+                mp3_bayt,
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=1,
+                sample_rate=SES_ORNEK_HIZI,
+            )
+            pcm = dec.samples.tobytes()
+            if pcm:
+                return pcm
+        except Exception as e:
+            log_ekle("HATA", f"miniaudio cozemedi: {str(e)[:80]}")
 
-    try:
-        import av
-        giris = av.open(io.BytesIO(mp3_bayt), format="mp3")
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=SES_ORNEK_HIZI)
-        parcalar = []
-        for kare in giris.decode(audio=0):
-            for yeni in resampler.resample(kare):
-                parcalar.append(bytes(yeni.planes[0]))
-        for yeni in resampler.resample(None):
-            parcalar.append(bytes(yeni.planes[0]))
-        pcm = b"".join(parcalar)
-        if pcm:
-            return pcm
-    except Exception as e:
-        log_ekle("HATA", f"av cozemedi: {str(e)[:80]}")
+    if av is not None:
+        giris = None
+        try:
+            giris = av.open(io.BytesIO(mp3_bayt), format="mp3")
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=SES_ORNEK_HIZI)
+            parcalar = []
+            for kare in giris.decode(audio=0):
+                for yeni in resampler.resample(kare):
+                    parcalar.append(np.asarray(yeni.to_ndarray(), dtype=np.int16).tobytes())
+            for yeni in resampler.resample(None):
+                parcalar.append(np.asarray(yeni.to_ndarray(), dtype=np.int16).tobytes())
+            pcm = b"".join(parcalar)
+            if pcm:
+                return pcm
+        except Exception as e:
+            log_ekle("HATA", f"av cozemedi: {str(e)[:80]}")
+        finally:
+            if giris is not None:
+                try:
+                    giris.close()
+                except Exception:
+                    pass
 
     try:
         proc = subprocess.run(
@@ -1069,44 +1092,40 @@ def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
 def pcm_isle(pcm: bytes) -> bytes:
     if len(pcm) < 1600:
         return b""
-    a = array.array("h")
-    a.frombytes(pcm[: len(pcm) // 2 * 2])
-    n = len(a)
-    ortalama = sum(a) / n
-    x = [v - ortalama for v in a]
-    rms = math.sqrt(sum(v * v for v in x) / n) + 1e-6
+    ham = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+    n = ham.size
+    if n == 0:
+        return b""
+
+    x = ham - np.mean(ham)
+    rms = float(np.sqrt(np.mean(x * x))) + 1e-6
     kazanc = min(10.0, HEDEF_RMS / rms)
     L = LIMITER_SEVIYE
 
+    y = L * np.tanh(x * kazanc / L)
+
     giris = min(80, n // 4)
+    if giris > 0:
+        y[:giris] *= np.arange(giris, dtype=np.float32) / giris
+
     cikis = min(320, n // 4)
+    if cikis > 0:
+        y[n - cikis :] *= np.arange(cikis - 1, -1, -1, dtype=np.float32) / cikis
 
-    cikti = array.array("h")
-    for i, v in enumerate(x):
-        y = L * math.tanh(v * kazanc / L)
-        if giris > 0 and i < giris:
-            y *= i / giris
-        if cikis > 0 and i >= n - cikis:
-            y *= (n - 1 - i) / cikis
-        if y > 32767:
-            y = 32767
-        elif y < -32767:
-            y = -32767
-        cikti.append(int(y))
-
-    cikti.extend(array.array("h", [0]) * int(SES_ORNEK_HIZI * 0.12))
+    np.clip(y, -32767.0, 32767.0, out=y)
+    sessizlik = np.zeros(int(SES_ORNEK_HIZI * 0.12), dtype=np.int16)
+    cikti = np.concatenate([y.astype(np.int16), sessizlik])
     return cikti.tobytes()
 
 
 def pcm_fade_out_kirp(pcm: bytes, limit: int) -> bytes:
     limit = max(2, limit // 2 * 2)
-    a = array.array("h")
-    a.frombytes(pcm[:limit])
-    n = len(a)
+    a = np.frombuffer(pcm[:limit], dtype=np.int16).copy()
+    n = a.size
     m = min(1600, n)
-    for k in range(m):
-        idx = n - m + k
-        a[idx] = int(a[idx] * ((m - 1 - k) / m))
+    if m > 0:
+        rampa = np.arange(m - 1, -1, -1, dtype=np.float32) / m
+        a[n - m :] = (a[n - m :].astype(np.float32) * rampa).astype(np.int16)
     return a.tobytes()
 
 
@@ -1120,7 +1139,8 @@ async def edge_mp3(metin: str) -> bytes:
 
 
 def gtts_mp3(metin: str) -> bytes:
-    from gtts import gTTS
+    if gTTS is None:
+        raise RuntimeError("gTTS yuklu degil")
     tampon = io.BytesIO()
     gTTS(text=metin, lang="tr").write_to_fp(tampon)
     return tampon.getvalue()
