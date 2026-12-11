@@ -3,7 +3,6 @@ uvicorn
 python-multipart
 edge-tts>=7.0.2
 gTTS
-miniaudio
 av
 numpy
 google-genai
