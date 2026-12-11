@@ -99,9 +99,9 @@ SAGLAYICI_SIRASI = ["gemini"] + _ham_sira
 
 TR_TZ = timezone(timedelta(hours=3))
 SES_ORNEK_HIZI = 16000
-HEDEF_RMS = 21500.0
-LIMITER_ESIK = 25500.0
-LIMITER_SEVIYE = 32500.0
+HEDEF_RMS = 13500.0
+LIMITER_ESIK = 18500.0
+LIMITER_SEVIYE = 24000.0
 VARSAYILAN_SEHIR = ("Gaziantep", 37.0662, 37.3833)
 MODEL_DENEME_SAYISI = 5
 MODEL_ZAMAN_BUTCESI = 35.0
@@ -538,7 +538,6 @@ def model_cagir(contents, sistem=None, arama=False, max_token=380,
 
 def model_akis_cagir(contents, sistem=None, arama=False, max_token=380,
                      sicaklik=0.1, butce=MODEL_ZAMAN_BUTCESI):
-    """Gemini yanitini cumle cumle akis halinde uretir (ilk cumle gecikmesini dusurur)."""
     global son_hata_turu, son_arama_kullanildi
     son_hata_turu = ""
     son_arama_kullanildi = False
@@ -1132,22 +1131,8 @@ def web_ara(soru: str) -> str:
     return sonuc
 
 
-# ==================== SES URETIMI (miniaudio / av + numpy / ffmpeg) ====================
+# ==================== SES URETIMI (av / ffmpeg + numpy / miniaudio) ====================
 def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
-    if miniaudio is not None:
-        try:
-            dec = miniaudio.decode(
-                mp3_bayt,
-                output_format=miniaudio.SampleFormat.SIGNED16,
-                nchannels=1,
-                sample_rate=SES_ORNEK_HIZI,
-            )
-            pcm = dec.samples.tobytes()
-            if pcm:
-                return pcm
-        except Exception as e:
-            log_ekle("HATA", f"miniaudio cozemedi: {str(e)[:80]}")
-
     if av is not None:
         giris = None
         try:
@@ -1182,9 +1167,24 @@ def mp3_den_pcm(mp3_bayt: bytes) -> bytes:
             stderr=subprocess.PIPE,
             timeout=20,
         )
-        return proc.stdout
+        if proc.stdout:
+            return proc.stdout
     except Exception as e:
         log_ekle("HATA", f"ffmpeg cozemedi: {str(e)[:80]}")
+
+    if miniaudio is not None:
+        try:
+            dec = miniaudio.decode(
+                mp3_bayt,
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=1,
+                sample_rate=SES_ORNEK_HIZI,
+            )
+            pcm = dec.samples.tobytes()
+            if pcm:
+                return pcm
+        except Exception as e:
+            log_ekle("HATA", f"miniaudio cozemedi: {str(e)[:80]}")
     return b""
 
 
@@ -1198,10 +1198,9 @@ def pcm_isle(pcm: bytes) -> bytes:
 
     x = ham - np.mean(ham)
     rms = float(np.sqrt(np.mean(x * x))) + 1e-6
-    kazanc = min(14.0, HEDEF_RMS / rms)
+    kazanc = min(8.0, HEDEF_RMS / rms)
     y = x * kazanc
 
-    # Yuksek ses siddeti + cizirtisiz soft-knee sinirlama
     esik = LIMITER_ESIK
     tavan = LIMITER_SEVIYE
     aralik = tavan - esik
@@ -1210,16 +1209,15 @@ def pcm_isle(pcm: bytes) -> bytes:
         asim = np.abs(y[ust_mask]) - esik
         y[ust_mask] = np.sign(y[ust_mask]) * (esik + aralik * np.tanh(asim / aralik))
 
-    giris = min(80, n // 4)
+    giris = min(160, n // 4)
     if giris > 0:
         y[:giris] *= np.arange(giris, dtype=np.float32) / giris
 
-    cikis = min(320, n // 4)
+    cikis = min(480, n // 4)
     if cikis > 0:
         y[n - cikis :] *= np.arange(cikis - 1, -1, -1, dtype=np.float32) / cikis
 
     np.clip(y, -32767.0, 32767.0, out=y)
-    # Son hecelerin DMA tamponunda kesilmemesi icin 0.28 sn kuyruk boslugu
     sessizlik = np.zeros(int(SES_ORNEK_HIZI * 0.28), dtype=np.int16)
     cikti = np.concatenate([y.astype(np.int16), sessizlik])
     return cikti.tobytes()
@@ -1237,7 +1235,7 @@ def pcm_fade_out_kirp(pcm: bytes, limit: int) -> bytes:
 
 
 async def edge_mp3(metin: str) -> bytes:
-    iletisim = edge_tts.Communicate(metin, "tr-TR-AhmetNeural", rate="+5%", volume="+50%")
+    iletisim = edge_tts.Communicate(metin, "tr-TR-AhmetNeural", rate="+0%", volume="+0%")
     tampon = io.BytesIO()
     async for parca in iletisim.stream():
         if parca["type"] == "audio":
@@ -1471,7 +1469,6 @@ def sesi_metne_cevir(wav_veri: bytes) -> tuple:
 
 
 def ses_yanit_akis_uretici(wav_veri: bytes, loop: asyncio.AbstractEventLoop, kuyruk: asyncio.Queue):
-    """Ses kaydini metne cevirir, ilk cumleden itibaren aninda kuyruga aktarir."""
     def gonder(oge):
         loop.call_soon_threadsafe(kuyruk.put_nowait, oge)
 
@@ -1502,7 +1499,6 @@ def ses_yanit_akis_uretici(wav_veri: bytes, loop: asyncio.AbstractEventLoop, kuy
                     "bilgiyi doğrulayamadığını açıkça söyle ve asla uydurma."
                 )
 
-        # Ilk saglayici Gemini ise cumle cumle gercek zamanli akis kullan
         if SAGLAYICI_SIRASI and SAGLAYICI_SIRASI[0] == "gemini" and client is not None:
             gemini_arama = arama_gerekli and not baglam
             toplanan_cumleler = []
@@ -1526,7 +1522,6 @@ def ses_yanit_akis_uretici(wav_veri: bytes, loop: asyncio.AbstractEventLoop, kuy
                 gonder(None)
                 return
 
-        # Yedek saglayicilar (Groq, Cerebras, Mistral, OpenRouter)
         model_adi, cevap, dogrulandi = cevap_uret(soru, sistem, False)
         if not cevap:
             gonder(("yedek", yedek_mesaj(), True))
@@ -1903,7 +1898,6 @@ async def sesli_sor(request: Request):
         son_model = "gemini"
 
         try:
-            # 1) Gelen her cumleyi aninda ekrana yaz ve TTS gorevini paralel baslat
             while True:
                 oge = await cumle_kuyrugu.get()
                 if oge is None:
@@ -1931,7 +1925,6 @@ async def sesli_sor(request: Request):
             tam_cevap = " ".join(cumle_metinleri)
             log_ekle("SESLI", f"[{son_model}] {tam_cevap}")
 
-            # 2) Tum TTS'leri beklemeden hazir olan her cumleyi aninda ESP32'ye akit
             for gorev in tts_gorevler:
                 parca_pcm = await gorev
                 if kalan_limit < 1600:
@@ -1977,7 +1970,6 @@ async def yazili_sor(request: Request):
     model_adi, cevap_metni = await asyncio.to_thread(metin_soru_yanitla, soru)
     temiz_cevap = metin_temizle(cevap_metni)
 
-    # Ekrana gecikmesiz yansit (TTS beklenmeden)
     durum["tur"] = "HAZIR"
     durum["ifade"] = "NORMAL"
     durum["metin"] = ascii_ekran(temiz_cevap)[:60] or "BOOT basili tut: Konus"
