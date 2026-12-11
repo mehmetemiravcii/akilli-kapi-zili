@@ -1,20 +1,23 @@
+import asyncio
 import base64
 import io
+import json
 import os
 import subprocess
 import tempfile
 import unicodedata
+import urllib.error
+import urllib.request
 import wave
 from datetime import datetime, timedelta, timezone
 
-import httpx
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 app = FastAPI(title="Sentio Akilli Kapi Zili")
 
 # ==================== ORTAM DEGISKENLERI ====================
-# API anahtari kod icine yazilmaz; Render -> Environment -> GEMINI_API_KEY uzerinden okunur
+# Render -> Environment -> GEMINI_API_KEY uzerinden okunur
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
@@ -160,18 +163,27 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> str:
         ],
     }
 
-    try:
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            r = await client.post(url, json=payload)
-            if r.status_code != 200:
+    def _istek_gonder() -> str:
+        govde = json.dumps(payload).encode("utf-8")
+        istek = urllib.request.Request(
+            url,
+            data=govde,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(istek, timeout=25) as yanit:
+            if yanit.status != 200:
                 return "Su an yanit olusturamiyorum, tekrar dener misin?"
-            data = r.json()
+            data = json.loads(yanit.read().decode("utf-8"))
             adaylar = data.get("candidates", [])
             if not adaylar:
                 return "Sesini tam anlayamadim, tekrar soyler misin?"
             parcalar = adaylar[0].get("content", {}).get("parts", [])
             cevap = "".join(p.get("text", "") for p in parcalar).strip()
             return cevap if cevap else "Sesini tam anlayamadim, tekrar soyler misin?"
+
+    try:
+        return await asyncio.to_thread(_istek_gonder)
     except Exception:
         return "Baglanti gecikti, lutfen tekrar sor."
 
