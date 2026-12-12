@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -8,17 +9,42 @@ import unicodedata
 import wave
 from datetime import datetime, timedelta, timezone
 
+import edge_tts
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from google import genai
 from google.genai import types
+from pydantic import BaseModel
 
 app = FastAPI(title="Sentio Akilli Kapi Zili")
 
 # ==================== ORTAM DEGISKENLERI ====================
-# Render -> Environment -> GEMINI_API_KEY uzerinden okunur
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
+
+# Emekliye ayrilan modelleri otomatik filtrele, guncel 3.x modellerini sirayla dene
+EMEKLI_MODELLER = {
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+}
+
+ADAY_MODELLER = []
+for m in [
+    ENV_MODEL,
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+]:
+    if m and m not in EMEKLI_MODELLER and m not in ADAY_MODELLER:
+        ADAY_MODELLER.append(m)
+
+AKTIF_MODEL = ADAY_MODELLER[0]
+TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -47,7 +73,7 @@ durum_state = {
     "ses_var": False,
     "bekleyen_pcm": b"",
     "son_olay_zamani": "",
-    "hareketler": [],     # {"zaman": "...", "tur": "...", "aciklama": "..."}
+    "hareketler": [],
 }
 
 kamera_state = {
@@ -66,7 +92,7 @@ def hareket_ekle(tur: str, aciklama: str):
             "aciklama": aciklama,
         },
     )
-    del durum_state["hareketler"][25:]
+    del durum_state["hareketler"][30:]
 
 
 def durum_guncelle(
@@ -90,7 +116,7 @@ def durum_guncelle(
         durum_state["ses_var"] = False
 
 
-# ==================== SES DONUSUMU VE GEMINI AI ====================
+# ==================== SES DONUSUMU (EDGE-TTS + PYAV) ====================
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -108,24 +134,45 @@ def mp3_to_pcm_pyav(mp3_yol: str) -> bytes:
     out_buf = bytearray()
     with av.open(mp3_yol) as container:
         for frame in container.decode(audio=0):
-            for resampled in resampler.resample(frame):
-                out_buf.extend(resampled.to_ndarray().tobytes())
+            resampled = resampler.resample(frame)
+            if not isinstance(resampled, list):
+                resampled = [resampled] if resampled is not None else []
+            for r_frame in resampled:
+                out_buf.extend(bytes(r_frame.planes[0]))
+
+        flushed = resampler.resample(None)
+        if flushed:
+            if not isinstance(flushed, list):
+                flushed = [flushed]
+            for r_frame in flushed:
+                out_buf.extend(bytes(r_frame.planes[0]))
     return bytes(out_buf)
 
 
-def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
-    """Metni gTTS ile MP3'e, ardindan ffmpeg veya PyAV ile 16kHz 16-bit mono PCM'e cevirir."""
+async def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
+    """Metni once Edge-TTS (noron ses) ile, hata olursa gTTS ile 16kHz mono PCM yapar."""
     mp3_yol = ""
     pcm_yol = ""
     try:
-        from gtts import gTTS
-
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as mp3_f:
             mp3_yol = mp3_f.name
         pcm_yol = mp3_yol + ".pcm"
 
-        tts = gTTS(text=metin, lang="tr")
-        tts.save(mp3_yol)
+        mp3_olustu = False
+        try:
+            communicate = edge_tts.Communicate(metin, TTS_SES_ADI)
+            await asyncio.wait_for(communicate.save(mp3_yol), timeout=12.0)
+            mp3_olustu = os.path.exists(mp3_yol) and os.path.getsize(mp3_yol) > 100
+        except Exception as edge_err:
+            print(f"[EDGE-TTS YEDEK] {edge_err}")
+
+        if not mp3_olustu:
+            def _gtts_kaydet():
+                from gtts import gTTS
+                tts = gTTS(text=metin, lang="tr")
+                tts.save(mp3_yol)
+
+            await asyncio.to_thread(_gtts_kaydet)
 
         pcm_veri = b""
         if shutil.which("ffmpeg"):
@@ -134,13 +181,19 @@ def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
                 "-f", "s16le", "-acodec", "pcm_s16le",
                 "-ar", "16000", "-ac", "1", pcm_yol,
             ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            await asyncio.to_thread(
+                subprocess.run,
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
             if os.path.exists(pcm_yol):
                 with open(pcm_yol, "rb") as f:
                     pcm_veri = f.read()
 
         if not pcm_veri:
-            pcm_veri = mp3_to_pcm_pyav(mp3_yol)
+            pcm_veri = await asyncio.to_thread(mp3_to_pcm_pyav, mp3_yol)
 
         if max_pcm > 0 and len(pcm_veri) > max_pcm:
             pcm_veri = pcm_veri[: (max_pcm & ~1)]
@@ -157,62 +210,108 @@ def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
                     pass
 
 
-async def gemini_sesli_yanitla(wav_bytes: bytes) -> str:
+# ==================== GEMINI YAPILANDIRILMIS KOMUT + SES MOTORU ====================
+class SentioKomutYaniti(BaseModel):
+    cevap: str
+    komut: str
+
+
+def komutu_uygula(komut: str):
+    k = (komut or "YOK").strip().upper()
+    if k == "FOTO_CEK":
+        kamera_state["istek"] = True
+        hareket_ekle("KOMUT", "Sesli komutla kapı kamerasından fotoğraf istendi")
+    elif k == "MOD_UYKU":
+        durum_guncelle(tur="HAZIR", ifade="UYKU", metin="Uyku modu aktif")
+        hareket_ekle("KOMUT", "Sesli komutla UYKU moduna geçildi")
+    elif k == "MOD_MUTLU":
+        durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Hos geldiniz!")
+        hareket_ekle("KOMUT", "Sesli komutla MUTLU / Karşılama moduna geçildi")
+    elif k == "MOD_NORMAL":
+        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek icin tusa basili tutun")
+        hareket_ekle("KOMUT", "Sesli komutla NORMAL moda dönüldü")
+    elif k == "ZIL_CAL":
+        durum_state["son_olay_zamani"] = tr_tam_zaman()
+        durum_guncelle(tur="ZIL", ifade="MUTLU", metin=f"Kapida misafir var! ({tr_saat()})")
+        hareket_ekle("KOMUT", "Sesli komutla kapı zili tetiklendi")
+    elif k == "ACIL_DURUM":
+        durum_state["son_olay_zamani"] = tr_tam_zaman()
+        durum_guncelle(tur="ACIL", ifade="NORMAL", metin=f"ACIL DURUM YARDIM CAGRISI! ({tr_saat()})")
+        hareket_ekle("KOMUT", "Sesli komutla ACİL DURUM tetiklendi!")
+    elif k == "SIFIRLA":
+        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek icin tusa basili tutun")
+        hareket_ekle("KOMUT", "Sesli komutla uyarılar sıfırlandı")
+
+
+async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
+    global AKTIF_MODEL
+
     if not GEMINI_API_KEY:
-        return "Render uzerinde GEMINI_API_KEY tanimli degil."
+        return "Render ayarlarinda GEMINI_API_KEY tanimli degil.", "YOK"
 
     sistem_talimati = (
-        "Sen Sentio adinda akilli kapi zili ve ev asistani robotsun. "
-        "Kullanicinin sesli sorusuna Turkce, dogal, samimi ve en fazla 2 kisa cumleyle net yanit ver. "
-        "Markdown, yildiz veya emoji kullanma."
+        f"Sen Sentio adinda akilli kapi zili ve ev asistani robotsun. Su anki tarih ve saat: {tr_tam_zaman()}. "
+        "Kullanicinin ses kaydini dinle ve hem Turkce dogal sesli yanit uret hem de gerekiyorsa sistem komutunu sec. "
+        "cevap alanina en fazla 2 kisa, net cumle yaz; markdown, yildiz veya emoji kullanma. "
+        "komut alanina sadece su degerlerden birini yaz: "
+        "FOTO_CEK (kapiya bak, fotograf cek, kim gelmis, kamerayi ac denirse), "
+        "MOD_UYKU (uyku moduna gec, uyu, iyi geceler denirse), "
+        "MOD_MUTLU (mutlu ol, gulumse, karsilama modunu ac denirse), "
+        "MOD_NORMAL (normal moda don, uyan, hazir ol denirse), "
+        "ZIL_CAL (zili cal, kapi zilini test et denirse), "
+        "ACIL_DURUM (acil durum baslat, yardim cagir denirse), "
+        "SIFIRLA (alarmi kapat, uyariyi sustur, sifirla denirse), "
+        "YOK (diger tum soru ve sohbetler icin)."
     )
 
-    def _istek_gonder() -> str:
+    def _istek_gonder() -> tuple[str, str]:
+        global AKTIF_MODEL
         client = genai.Client(api_key=GEMINI_API_KEY)
         ses_parcasi = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
 
-        try:
-            yanit = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=[ses_parcasi, "Bu ses kaydindaki soruyu veya istegi yanitla."],
-                config=types.GenerateContentConfig(
-                    system_instruction=sistem_talimati,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                    temperature=0.6,
-                ),
-            )
-        except Exception as ilk_hata:
-            # Secilen model thinking_config desteklemiyorsa standart yapilandirmayla dene
-            if "thinking" in str(ilk_hata).lower():
+        son_hata = None
+        for model_adi in ADAY_MODELLER:
+            try:
                 yanit = client.models.generate_content(
-                    model=GEMINI_MODEL,
-                    contents=[ses_parcasi, "Bu ses kaydindaki soruyu veya istegi yanitla."],
+                    model=model_adi,
+                    contents=[ses_parcasi, "Ses kaydindaki komutu veya soruyu isle."],
                     config=types.GenerateContentConfig(
                         system_instruction=sistem_talimati,
-                        temperature=0.6,
+                        response_mime_type="application/json",
+                        response_schema=SentioKomutYaniti,
+                        temperature=0.4,
                     ),
                 )
-            else:
+                AKTIF_MODEL = model_adi
+                ham = (yanit.text or "").strip()
+                veri = json.loads(ham)
+                cevap = str(veri.get("cevap", "")).strip() or "Anlasildi."
+                komut = str(veri.get("komut", "YOK")).strip().upper()
+                return cevap, komut
+            except Exception as e:
+                son_hata = e
+                hata_str = str(e)
+                if "404" in hata_str or "NOT_FOUND" in hata_str or "not found" in hata_str.lower():
+                    print(f"[MODEL ATLANDI] {model_adi} bulunamadi, sonraki deneniyor...")
+                    continue
                 raise
 
-        cevap = (yanit.text or "").strip()
-        return cevap if cevap else "Sesini tam anlayamadim, tekrar soyler misin?"
+        if son_hata:
+            raise son_hata
+        return "Sesini tam anlayamadim, tekrar soyler misin?", "YOK"
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=28.0)
+        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=25.0)
     except asyncio.TimeoutError:
-        print("[GEMINI HATA] 28 saniye zaman asimi")
-        return "Yapay zeka yaniti gecikti, tekrar sor."
+        return "Yapay zeka yaniti gecikti, tekrar dener misin?", "YOK"
     except Exception as e:
         hata_metni = str(e)
         print(f"[GEMINI HATA] {hata_metni}")
         if "API_KEY_INVALID" in hata_metni or "403" in hata_metni or "API key" in hata_metni:
-            return "Gemini API anahtari gecersiz, Render ayarindan yeni anahtar gir."
+            return "Gemini API anahtari gecersiz gorunuyor, kontrol et.", "YOK"
         if "429" in hata_metni or "RESOURCE_EXHAUSTED" in hata_metni or "quota" in hata_metni.lower():
-            return "Gemini kullanim kotasi doldu, biraz sonra tekrar sor."
-        if "404" in hata_metni or "not found" in hata_metni.lower():
-            return "Secilen Gemini modeli bulunamadi."
-        return "Yapay zeka baglanti hatasi verdi, tekrar sor."
+            return "Gemini kullanim kotasi doldu, biraz sonra tekrar dene.", "YOK"
+        return "Yapay zeka baglantisinda sorun olustu, tekrar sor.", "YOK"
 
 
 # ==================== ESP32-S3 UC NOKTALARI ====================
@@ -282,14 +381,18 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=524288)):
         return JSONResponse({"metin": "Ses cok kisa, tusa basili tutup tekrar konus."})
 
     wav_veri = pcm_to_wav(ham_pcm, 16000)
-    cevap = await gemini_sesli_yanitla(wav_veri)
-    hareket_ekle("AI", f"Sesli Asistan: {cevap}")
+    cevap, komut = await gemini_sesli_yanitla(wav_veri)
 
-    durum_state["tur"] = "HAZIR"
-    durum_state["ifade"] = "NORMAL"
-    durum_state["metin"] = "Dinlemek icin tusa basili tutun"
+    if komut and komut != "YOK":
+        komutu_uygula(komut)
+        hareket_ekle("AI", f"[{komut}] {cevap}")
+    else:
+        hareket_ekle("AI", f"Sesli Asistan: {cevap}")
+        durum_state["tur"] = "HAZIR"
+        durum_state["ifade"] = "NORMAL"
+        durum_state["metin"] = "Dinlemek icin tusa basili tutun"
 
-    yanit_pcm = await asyncio.to_thread(metni_pcm_yap, cevap, x_max_pcm)
+    yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm)
     if yanit_pcm:
         return Response(
             content=yanit_pcm,
@@ -370,9 +473,9 @@ async def panel_mesaj_gonder(request: Request):
     if not metin:
         return {"ok": False}
     hareket_ekle("DUYURU", f"Sesli duyuru gönderildi: \"{metin}\"")
-    pcm = await asyncio.to_thread(metni_pcm_yap, metin)
+    pcm = await metni_pcm_yap(metin)
     durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=metin, ses_pcm=pcm)
-    return {"ok": True}
+    return {"ok": True, "ses_bayt": len(pcm)}
 
 
 @app.post("/panel-hareket-temizle")
@@ -392,7 +495,7 @@ async def panel_durum():
         "foto_var": len(kamera_state["jpeg"]) > 0,
         "foto_saat": kamera_state["saat"],
         "api_hazir": bool(GEMINI_API_KEY),
-        "model": GEMINI_MODEL,
+        "model": AKTIF_MODEL,
         "hareketler": durum_state["hareketler"],
     }
 
@@ -417,7 +520,6 @@ async def ana_sayfa():
     --green: #10b981;
     --amber: #f59e0b;
     --red: #ef4444;
-    --blue: #3b82f6;
   }
   * { box-sizing: border-box; }
   body {
@@ -554,7 +656,7 @@ async def ana_sayfa():
     list-style: none;
     padding: 0;
     margin: 0;
-    max-height: 430px;
+    max-height: 440px;
     overflow-y: auto;
   }
   .log-item {
@@ -571,7 +673,7 @@ async def ana_sayfa():
     font-weight: 700;
     padding: 3px 7px;
     border-radius: 6px;
-    min-width: 56px;
+    min-width: 62px;
     text-align: center;
     background: #1e293b;
     color: #94a3b8;
@@ -579,6 +681,7 @@ async def ana_sayfa():
   .tag.ZIL { background: rgba(245,158,11,0.2); color: #fbbf24; }
   .tag.ACIL { background: rgba(239,68,68,0.2); color: #f87171; }
   .tag.AI { background: rgba(6,182,212,0.2); color: #22d3ee; }
+  .tag.KOMUT { background: rgba(168,85,247,0.22); color: #c084fc; }
   .tag.KAMERA { background: rgba(59,130,246,0.2); color: #60a5fa; }
   .tag.DUYURU { background: rgba(16,185,129,0.2); color: #34d399; }
   .log-body { flex: 1; }
@@ -602,7 +705,6 @@ async def ana_sayfa():
   </div>
 
   <div class="grid">
-    <!-- SOL KOLON: KAMERA + SESLI DUYURU + ROBOT MODU -->
     <div>
       <div class="card">
         <div class="card-head">
@@ -628,7 +730,7 @@ async def ana_sayfa():
       <div class="card">
         <div class="card-head">
           <h2>İç Üniteye Sesli Duyuru Gönder</h2>
-          <span class="sub">Hoparlörden sesli okunur</span>
+          <button class="sm" onclick="hizliMesaj('Sentio ses sistemi aktif ve hazır.')">Hoparlör Testi</button>
         </div>
         <div class="input-group">
           <input id="msgInput" placeholder="Örn: Kargoyu kapının önüne bırakabilirsiniz..." onkeydown="if(event.key==='Enter') mesajGonder()" />
@@ -656,13 +758,12 @@ async def ana_sayfa():
       </div>
     </div>
 
-    <!-- SAG KOLON: SON HAREKETLER -->
     <div>
       <div class="card">
         <div class="card-head">
           <div>
             <h2>Son Hareketler</h2>
-            <div class="sub">Zil, kamera, sesli asistan ve panel kayıtları</div>
+            <div class="sub">Zil, kamera, sesli komut ve panel kayıtları</div>
           </div>
           <button class="sm danger" onclick="hareketTemizle()">Temizle</button>
         </div>
