@@ -16,8 +16,6 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 app = FastAPI(title="Sentio Akilli Kapi Zili")
 
-# ==================== ORTAM DEGISKENLERI ====================
-# Render -> Environment -> GEMINI_API_KEY uzerinden okunur
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
@@ -29,7 +27,7 @@ def tr_saat() -> str:
 
 
 def tr_tam_zaman() -> str:
-    return datetime.now(TR_TZ).strftime("%H:%M:%S")
+    return datetime.now(TR_TZ).strftime("%d.%m %H:%M:%S")
 
 
 def ascii_temizle(metin: str) -> str:
@@ -39,15 +37,15 @@ def ascii_temizle(metin: str) -> str:
     return " ".join(temiz.split())[:180]
 
 
-# ==================== SISTEM DURUMU ====================
 durum_state = {
     "id": 1,
-    "tur": "HAZIR",       # HAZIR | ZIL | ACIL | NORMAL
-    "ifade": "NORMAL",    # NORMAL | MUTLU | UYKU
+    "tur": "HAZIR",
+    "ifade": "NORMAL",
     "metin": "Dinlemek icin tusa basili tutun",
     "ses_var": False,
     "bekleyen_pcm": b"",
     "son_olay_zamani": "",
+    "hareketler": [],
 }
 
 kamera_state = {
@@ -55,6 +53,12 @@ kamera_state = {
     "saat": "",
     "istek": False,
 }
+
+
+def hareket_ekle(aciklama: str):
+    kayit = f"[{tr_tam_zaman()}] {aciklama}"
+    durum_state["hareketler"].insert(0, kayit)
+    del durum_state["hareketler"][5:]
 
 
 def durum_guncelle(
@@ -78,7 +82,6 @@ def durum_guncelle(
         durum_state["ses_var"] = False
 
 
-# ==================== SES DONUSUMU VE GEMINI YARDIMCILARI ====================
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -90,7 +93,6 @@ def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
 
 
 def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
-    """Metni gTTS + ffmpeg ile 16kHz 16-bit mono ham PCM'e cevirir."""
     try:
         from gtts import gTTS
 
@@ -102,19 +104,9 @@ def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
         tts.save(mp3_yol)
 
         cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            mp3_yol,
-            "-f",
-            "s16le",
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            pcm_yol,
+            "ffmpeg", "-y", "-i", mp3_yol,
+            "-f", "s16le", "-acodec", "pcm_s16le",
+            "-ar", "16000", "-ac", "1", pcm_yol,
         ]
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
 
@@ -188,7 +180,6 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> str:
         return "Baglanti gecikti, lutfen tekrar sor."
 
 
-# ==================== ESP32-S3 UC NOKTALARI ====================
 @app.get("/durum")
 async def durum_getir():
     return {
@@ -227,6 +218,7 @@ async def ses_pcm_getir(x_max_pcm: int = Header(default=524288)):
 @app.post("/zil")
 async def kapi_zili_bildir():
     durum_state["son_olay_zamani"] = tr_tam_zaman()
+    hareket_ekle("Kapı zili çaldı")
     durum_guncelle(
         tur="ZIL",
         ifade="MUTLU",
@@ -238,6 +230,7 @@ async def kapi_zili_bildir():
 @app.post("/acil")
 async def acil_durum_bildir():
     durum_state["son_olay_zamani"] = tr_tam_zaman()
+    hareket_ekle("ACİL DURUM yardım çağrısı!")
     durum_guncelle(
         tur="ACIL",
         ifade="NORMAL",
@@ -254,10 +247,11 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=524288)):
 
     wav_veri = pcm_to_wav(ham_pcm, 16000)
     cevap = await gemini_sesli_yanitla(wav_veri)
+    hareket_ekle(f"Sesli Asistan: {cevap[:60]}")
 
     durum_state["tur"] = "HAZIR"
-    durum_state["ifade"] = "MUTLU"
-    durum_state["metin"] = cevap
+    durum_state["ifade"] = "NORMAL"
+    durum_state["metin"] = "Dinlemek icin tusa basili tutun"
 
     yanit_pcm = metni_pcm_yap(cevap, max_pcm=x_max_pcm)
     if yanit_pcm:
@@ -274,7 +268,6 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=524288)):
     return JSONResponse({"metin": cevap})
 
 
-# ==================== ESP32-CAM UC NOKTALARI ====================
 @app.post("/kamera-yukle")
 async def kamera_yukle(request: Request):
     veri = await request.body()
@@ -283,6 +276,7 @@ async def kamera_yukle(request: Request):
     kamera_state["jpeg"] = veri
     kamera_state["saat"] = tr_tam_zaman()
     kamera_state["istek"] = False
+    hareket_ekle("Kapı kamerası görüntü yakaladı")
     return {"ok": True, "boyut": len(veri), "saat": kamera_state["saat"]}
 
 
@@ -308,7 +302,6 @@ async def kamera_istek_durum():
     return {"istek": kamera_state["istek"], "son_saat": kamera_state["saat"]}
 
 
-# ==================== WEB KONTROL PANELI ====================
 @app.post("/panel-sifirla")
 async def panel_sifirla():
     durum_guncelle(
@@ -325,6 +318,7 @@ async def panel_mesaj_gonder(request: Request):
     metin = str(veri.get("metin", "")).strip()
     if not metin:
         return {"ok": False}
+    hareket_ekle(f"Panel Mesajı: {metin[:50]}")
     pcm = metni_pcm_yap(metin)
     durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=metin, ses_pcm=pcm)
     return {"ok": True}
@@ -339,6 +333,7 @@ async def panel_durum():
         "olay_saat": durum_state["son_olay_zamani"],
         "foto_var": len(kamera_state["jpeg"]) > 0,
         "foto_saat": kamera_state["saat"],
+        "hareketler": durum_state["hareketler"],
     }
 
 
@@ -362,8 +357,10 @@ async def ana_sayfa():
   img { width: 100%; border-radius: 8px; background: #010409; min-height: 240px; object-fit: contain; margin-top: 10px; }
   button { background: #238636; color: #fff; border: none; padding: 10px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; }
   button.sec { background: #30363d; }
-  button.warn { background: #da3633; }
   input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #fff; }
+  ul.log { list-style: none; padding: 0; margin: 8px 0 0 0; font-size: 13px; color: #c9d1d9; }
+  ul.log li { padding: 6px 0; border-bottom: 1px solid #21262d; }
+  ul.log li:last-child { border-bottom: none; }
 </style>
 </head>
 <body>
@@ -378,6 +375,11 @@ async def ana_sayfa():
       <button class="sec" onclick="sifirla()">Uyariyi Sifirla</button>
       <span id="saatBilgi" style="font-size:13px;color:#8b949e"></span>
     </div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">Son Hareketler</h3>
+    <ul id="hareketListe" class="log"><li>Henuz hareket yok</li></ul>
   </div>
 
   <div class="card">
@@ -407,6 +409,10 @@ async function yenile() {
   b.className = 'badge ' + d.tur;
   document.getElementById('durumMetin').textContent = d.metin;
   document.getElementById('saatBilgi').textContent = 'Sunucu Saati: ' + d.saat;
+  const ul = document.getElementById('hareketListe');
+  if (d.hareketler && d.hareketler.length > 0) {
+    ul.innerHTML = d.hareketler.map(x => '<li>' + x + '</li>').join('');
+  }
   if (d.foto_var && d.foto_saat !== sonFotoSaat) {
     sonFotoSaat = d.foto_saat;
     document.getElementById('fotoSaat').textContent = 'Son Cekim: ' + d.foto_saat;
