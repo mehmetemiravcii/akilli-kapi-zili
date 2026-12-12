@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import av
 import edge_tts
+import httpx
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from google import genai
@@ -18,6 +19,8 @@ app = FastAPI(title="Sentio Akilli Kapi Zili")
 
 # ==================== ORTAM DEGISKENLERI ====================
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
 ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 
 EMEKLI_MODELLER = {
@@ -55,11 +58,20 @@ def tr_tam_zaman() -> str:
     return datetime.now(TR_TZ).strftime("%d.%m.%Y %H:%M:%S")
 
 
+def tr_tarih_uzun() -> str:
+    aylar = [
+        "", "Ocak", "Subat", "Mart", "Nisan", "Mayis", "Haziran",
+        "Temmuz", "Agustos", "Eylul", "Ekim", "Kasim", "Aralik",
+    ]
+    simdi = datetime.now(TR_TZ)
+    return f"{simdi.day} {aylar[simdi.month]} {simdi.year}, saat {simdi.strftime('%H:%M')}"
+
+
 def ascii_temizle(metin: str) -> str:
     donusum = str.maketrans("çÇğĞıİöÖşŞüÜ", "cCgGiIoOsSuU")
     temiz = metin.translate(donusum)
     temiz = unicodedata.normalize("NFKD", temiz).encode("ascii", "ignore").decode("ascii")
-    return " ".join(temiz.split())[:180]
+    return " ".join(temiz.split())[:240]
 
 
 # ==================== SISTEM DURUMU VE HAREKET GECMISI ====================
@@ -126,7 +138,6 @@ def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
 
 
 def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes:
-    """MP3 baytlarini diske yazmadan RAM icinde 24kHz s16 mono PCM'e cevirir (sifir dolgu bayti)."""
     resampler = av.AudioResampler(format="s16", layout="mono", rate=hedef_hz)
     out_buf = bytearray()
 
@@ -136,7 +147,6 @@ def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes
             if not isinstance(resampled, list):
                 resampled = [resampled] if resampled is not None else []
             for r_frame in resampled:
-                # to_ndarray() yalnizca gercek ses orneklerini alir, hizalama dolgusunu dislar
                 out_buf.extend(r_frame.to_ndarray().tobytes())
 
         flushed = resampler.resample(None)
@@ -150,7 +160,6 @@ def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes
 
 
 async def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
-    """Edge-TTS ses akisini RAM tamponuna alir ve aninda temiz 24kHz PCM uretir."""
     try:
         mp3_buf = bytearray()
         try:
@@ -180,7 +189,82 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
         return b""
 
 
-# ==================== GEMINI YAPILANDIRILMIS KOMUT + SES MOTORU ====================
+# ==================== GROQ WHISPER + TAVILY CANLI WEB ARAMA ====================
+async def groq_ses_coz(wav_bytes: bytes) -> str:
+    """GROQ_API_KEY mevcutsa Whisper Large v3 Turbo ile sesi ~0.4 saniyede metne cevirir."""
+    if not GROQ_API_KEY:
+        return ""
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                files={"file": ("soru.wav", wav_bytes, "audio/wav")},
+                data={
+                    "model": "whisper-large-v3-turbo",
+                    "language": "tr",
+                    "response_format": "json",
+                },
+            )
+            if resp.status_code == 200:
+                return str(resp.json().get("text", "")).strip()
+            print(f"[GROQ STT UYARI] HTTP {resp.status_code}: {resp.text[:160]}")
+    except Exception as e:
+        print(f"[GROQ STT HATA] {e}")
+    return ""
+
+
+async def tavily_web_ara(sorgu: str) -> str:
+    """TAVILY_API_KEY mevcutsa mac skorlari, hava durumu ve guncel haberleri ceker."""
+    if not TAVILY_API_KEY or not sorgu:
+        return ""
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                "https://api.tavily.com/search",
+                json={
+                    "api_key": TAVILY_API_KEY,
+                    "query": sorgu,
+                    "search_depth": "basic",
+                    "include_answer": True,
+                    "max_results": 4,
+                },
+            )
+            if resp.status_code == 200:
+                veri = resp.json()
+                parcalar = []
+                ozet = str(veri.get("answer", "")).strip()
+                if ozet:
+                    parcalar.append(f"Ozet: {ozet}")
+                for r in veri.get("results", [])[:3]:
+                    baslik = str(r.get("title", "")).strip()
+                    icerik = str(r.get("content", "")).strip()[:280]
+                    if icerik:
+                        parcalar.append(f"- {baslik}: {icerik}")
+                return "\n".join(parcalar)
+            print(f"[TAVILY UYARI] HTTP {resp.status_code}: {resp.text[:160]}")
+    except Exception as e:
+        print(f"[TAVILY HATA] {e}")
+    return ""
+
+
+def canli_arama_gerekli_mi(metin: str) -> bool:
+    if not metin:
+        return False
+    m = metin.lower()
+    # Kisa cihaz komutlari icin web aramasi yapma
+    komut_kelimeleri = [
+        "uyku moduna", "uyu ", "uyumaya", "normal moda", "uyan",
+        "mutlu ol", "gülümse", "gulumse", "karşılama", "karsilama",
+        "kapıya bak", "kapiya bak", "fotoğraf çek", "fotograf cek",
+        "zili çal", "zili cal", "acil durum", "alarmı kapat", "uyarıyı kapat",
+    ]
+    if any(k in m for k in komut_kelimeleri) and len(m) < 45:
+        return False
+    return True
+
+
+# ==================== GEMINI YAPILANDIRILMIS KOMUT + DETAYLI YANIT MOTORU ====================
 class SentioKomutYaniti(BaseModel):
     cevap: str
     komut: str
@@ -219,11 +303,23 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
     if not GEMINI_API_KEY:
         return "Render ayarlarinda GEMINI_API_KEY tanimli degil.", "YOK"
 
+    # 1. Groq Whisper ile hizli Turkce transkripsiyon
+    transkript = await groq_ses_coz(wav_bytes)
+    web_baglam = ""
+
+    # 2. Tavily API aktifse canli mac skoru / hava durumu / haber bilgisini cek
+    if transkript and TAVILY_API_KEY and canli_arama_gerekli_mi(transkript):
+        web_baglam = await tavily_web_ara(f"{transkript} {tr_tarih_uzun()}")
+
     sistem_talimati = (
-        f"Sen Sentio adinda akilli kapi zili ve ev asistani robotsun. Su anki tarih ve saat: {tr_tam_zaman()}. "
-        "Kullanicinin ses kaydini dinle ve hem Turkce dogal sesli yanit uret hem de gerekiyorsa sistem komutunu sec. "
-        "cevap alanina en fazla 2 kisa, net cumle yaz; markdown, yildiz veya emoji kullanma. "
-        "komut alanina sadece su degerlerden birini yaz: "
+        f"Sen Sentio adinda akilli kapi zili ve ev asistani robotsun. Su anki tarih ve saat: {tr_tarih_uzun()}. "
+        "Kullaniciya Turkce, akici, dogal ve net yanit ver. Markdown, yildiz, madde isareti veya emoji kullanma. "
+        "KURALLAR: "
+        "1) Kullanici mac skoru, fikstur, puan durumu, hava durumu, haber, doviz veya guncel bir bilgi soruyorsa "
+        "verilen canli arama sonuclarini kullanarak net rakamlarla (skor, gol dakikalari, sicaklik, yagis durumu, tarih) "
+        "3 veya 4 bilgilendirici cumleyle detayli cevap ver. "
+        "2) Gunluk sohbet veya cihaz komutlarinda 1-2 net cumle kur. "
+        "3) komut alanina sadece su degerlerden birini yaz: "
         "FOTO_CEK (kapiya bak, fotograf cek, kim gelmis, kamerayi ac denirse), "
         "MOD_UYKU (uyku moduna gec, uyu, iyi geceler denirse), "
         "MOD_MUTLU (mutlu ol, gulumse, karsilama modunu ac denirse), "
@@ -237,19 +333,47 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
     def _istek_gonder() -> tuple[str, str]:
         global AKTIF_MODEL
         client = genai.Client(api_key=GEMINI_API_KEY)
-        ses_parcasi = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
+
+        icerik = []
+        if transkript:
+            istek_metni = f"Kullanicinin sorusu: {transkript}"
+            if web_baglam:
+                istek_metni += f"\n\nGuncel Web Arama Sonuclari:\n{web_baglam}"
+            icerik.append(istek_metni)
+        else:
+            icerik.append(types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"))
+            icerik.append("Ses kaydindaki soruyu veya komutu isle.")
 
         son_hata = None
         for model_adi in ADAY_MODELLER:
             try:
+                # Tavily baglami yoksa ve soru soruluyorsa Google Search Grounding ile yedekli calis
+                if not web_baglam and (not transkript or canli_arama_gerekli_mi(transkript)):
+                    try:
+                        arama_yanit = client.models.generate_content(
+                            model=model_adi,
+                            contents=icerik,
+                            config=types.GenerateContentConfig(
+                                system_instruction=sistem_talimati,
+                                tools=[types.Tool(google_search=types.GoogleSearch())],
+                                temperature=0.3,
+                            ),
+                        )
+                        AKTIF_MODEL = model_adi
+                        metin = (arama_yanit.text or "").strip()
+                        if metin:
+                            return metin, "YOK"
+                    except Exception as gs_err:
+                        print(f"[GOOGLE SEARCH YEDEK] {gs_err}")
+
                 yanit = client.models.generate_content(
                     model=model_adi,
-                    contents=[ses_parcasi, "Ses kaydindaki komutu veya soruyu isle."],
+                    contents=icerik,
                     config=types.GenerateContentConfig(
                         system_instruction=sistem_talimati,
                         response_mime_type="application/json",
                         response_schema=SentioKomutYaniti,
-                        temperature=0.4,
+                        temperature=0.35,
                     ),
                 )
                 AKTIF_MODEL = model_adi
@@ -270,7 +394,8 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
         return "Sesini tam anlayamadim, tekrar soyler misin?", "YOK"
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=22.0)
+        cevap, komut = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=24.0)
+        return cevap, komut
     except asyncio.TimeoutError:
         return "Yapay zeka yaniti gecikti, tekrar dener misin?", "YOK"
     except Exception as e:
@@ -352,7 +477,6 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=524288)):
     wav_veri = pcm_to_wav(ham_pcm, 16000)
     cevap, komut = await gemini_sesli_yanitla(wav_veri)
 
-    # Sesi bellek icinde hazirla ve S3 ile web panelini ayni anda guncelle
     yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm)
 
     if komut and komut != "YOK":
@@ -431,10 +555,15 @@ async def panel_ifade_ayarla(request: Request):
     yeni_ifade = str(veri.get("ifade", "NORMAL")).upper()
     yeni_tur = str(veri.get("tur", "HAZIR")).upper()
     metin = str(veri.get("metin", "")).strip() or "Dinlemek icin tusa basili tutun"
+    seslendir = bool(veri.get("seslendir", False))
 
-    hareket_ekle("MOD", f"Ekran modu değiştirildi: {yeni_tur} / {yeni_ifade}")
-    durum_guncelle(tur=yeni_tur, ifade=yeni_ifade, metin=metin)
-    return {"ok": True}
+    pcm = b""
+    if seslendir and metin:
+        pcm = await metni_pcm_yap(metin)
+
+    hareket_ekle("MOD", f"Ekran modu değiştirildi: {yeni_tur} / {yeni_ifade} ({metin})")
+    durum_guncelle(tur=yeni_tur, ifade=yeni_ifade, metin=metin, ses_pcm=pcm)
+    return {"ok": True, "tur": yeni_tur, "ifade": yeni_ifade}
 
 
 @app.post("/panel-mesaj")
@@ -466,6 +595,8 @@ async def panel_durum():
         "foto_var": len(kamera_state["jpeg"]) > 0,
         "foto_saat": kamera_state["saat"],
         "api_hazir": bool(GEMINI_API_KEY),
+        "groq_hazir": bool(GROQ_API_KEY),
+        "tavily_hazir": bool(TAVILY_API_KEY),
         "model": AKTIF_MODEL,
         "hareketler": durum_state["hareketler"],
     }
@@ -519,15 +650,16 @@ async def ana_sayfa():
     background: var(--cyan); box-shadow: 0 0 12px var(--cyan);
   }
   .brand h1 { font-size: 18px; margin: 0; letter-spacing: 0.3px; }
-  .status-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .status-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .pill {
-    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
     background: var(--card-2); border: 1px solid var(--border); color: var(--muted);
   }
   .pill.HAZIR { background: rgba(16,185,129,0.15); color: #34d399; border-color: rgba(16,185,129,0.4); }
   .pill.ZIL { background: rgba(245,158,11,0.18); color: #fbbf24; border-color: rgba(245,158,11,0.5); }
   .pill.ACIL { background: rgba(239,68,68,0.2); color: #f87171; border-color: rgba(239,68,68,0.5); }
   .pill.ai-ok { color: #38bdf8; border-color: rgba(56,189,248,0.35); }
+  .pill.ai-warn { color: #fbbf24; border-color: rgba(251,191,36,0.35); }
   .pill.ai-err { color: #f87171; border-color: rgba(248,113,113,0.45); }
 
   .grid {
@@ -593,13 +725,18 @@ async def ana_sayfa():
     transition: 0.15s ease;
   }
   button:hover { border-color: var(--cyan); background: #1e293b; }
+  button.active-mode {
+    border-color: var(--cyan);
+    background: rgba(6,182,212,0.18);
+    color: #67e8f9;
+  }
   button.primary { background: #0284c7; border-color: #0369a1; color: #fff; }
   button.primary:hover { background: #0369a1; }
   button.success { background: #059669; border-color: #047857; color: #fff; }
   button.success:hover { background: #047857; }
   button.danger { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
   button.danger:hover { background: rgba(239,68,68,0.28); }
-  button.sm { padding: 6px 10px; font-size: 12px; }
+  button.sm { padding: 7px 11px; font-size: 12px; }
 
   .input-group { display: flex; gap: 8px; margin-bottom: 10px; }
   input {
@@ -670,7 +807,9 @@ async def ana_sayfa():
       </div>
     </div>
     <div class="status-group">
-      <span id="aiBadge" class="pill ai-ok">AI: Kontrol ediliyor</span>
+      <span id="aiBadge" class="pill ai-ok">Gemini: ...</span>
+      <span id="groqBadge" class="pill ai-ok">Groq STT: ...</span>
+      <span id="tavilyBadge" class="pill ai-ok">Web Arama: ...</span>
       <span id="durumBadge" class="pill HAZIR">HAZIR</span>
     </div>
   </div>
@@ -721,10 +860,10 @@ async def ana_sayfa():
         </div>
         <div class="active-msg" id="durumMetin">Sistem durumu yükleniyor...</div>
         <div class="btn-row">
-          <button class="sm" onclick="modAyarla('HAZIR','NORMAL','Dinlemek icin tusa basili tutun')">Normal Yüz</button>
-          <button class="sm" onclick="modAyarla('HAZIR','MUTLU','Hos geldiniz!')">Misafir Karşılama</button>
-          <button class="sm" onclick="modAyarla('HAZIR','UYKU','Uyku modu aktif')">Uyku Modu</button>
-          <button class="sm danger" onclick="modAyarla('ACIL','NORMAL','ACIL DURUM YARDIM CAGRISI!')">Acil Durum Ekranı</button>
+          <button id="btnNormal" class="sm" onclick="modAyarla('HAZIR','NORMAL','Dinlemek icin tusa basili tutun', false)">Normal Yüz</button>
+          <button id="btnMutlu" class="sm" onclick="modAyarla('HAZIR','MUTLU','Hoş geldiniz!', true)">Misafir Karşılama</button>
+          <button id="btnUyku" class="sm" onclick="modAyarla('HAZIR','UYKU','Uyku modu aktif', false)">Uyku Modu</button>
+          <button id="btnAcil" class="sm danger" onclick="modAyarla('ACIL','NORMAL','ACIL DURUM YARDIM CAGRISI!', false)">Acil Durum Ekranı</button>
         </div>
       </div>
     </div>
@@ -760,15 +899,27 @@ async function yenile() {
 
     const aiBadge = document.getElementById('aiBadge');
     if (d.api_hazir) {
-      aiBadge.textContent = 'AI Hazır (' + d.model + ')';
+      aiBadge.textContent = 'Gemini: ' + d.model;
       aiBadge.className = 'pill ai-ok';
     } else {
-      aiBadge.textContent = 'AI Anahtarı Eksik!';
+      aiBadge.textContent = 'Gemini Anahtarı Yok!';
       aiBadge.className = 'pill ai-err';
     }
 
+    const groqBadge = document.getElementById('groqBadge');
+    groqBadge.textContent = d.groq_hazir ? 'Groq STT: Aktif' : 'Groq STT: Yedek Mod';
+    groqBadge.className = d.groq_hazir ? 'pill ai-ok' : 'pill ai-warn';
+
+    const tavilyBadge = document.getElementById('tavilyBadge');
+    tavilyBadge.textContent = d.tavily_hazir ? 'Tavily Web: Aktif' : 'Web: Google Arama';
+    tavilyBadge.className = 'pill ai-ok';
+
     document.getElementById('saatBilgi').textContent = 'Sunucu Saati: ' + d.saat;
-    document.getElementById('durumMetin').textContent = 'Ekran Mesajı: ' + d.metin;
+    document.getElementById('durumMetin').textContent = 'Aktif Ekran Mesajı: ' + d.metin;
+
+    document.getElementById('btnNormal').classList.toggle('active-mode', d.tur === 'HAZIR' && d.ifade === 'NORMAL');
+    document.getElementById('btnMutlu').classList.toggle('active-mode', d.tur === 'HAZIR' && d.ifade === 'MUTLU');
+    document.getElementById('btnUyku').classList.toggle('active-mode', d.tur === 'HAZIR' && d.ifade === 'UYKU');
 
     const ul = document.getElementById('hareketListe');
     if (d.hareketler && d.hareketler.length > 0) {
@@ -804,11 +955,12 @@ async function sifirla() {
   yenile();
 }
 
-async function modAyarla(tur, ifade, metin) {
+async function modAyarla(tur, ifade, metin, seslendir) {
+  document.getElementById('durumMetin').textContent = 'Uygulanıyor: ' + metin;
   await fetch('/panel-ifade', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tur, ifade, metin })
+    body: JSON.stringify({ tur, ifade, metin, seslendir })
   });
   yenile();
 }
