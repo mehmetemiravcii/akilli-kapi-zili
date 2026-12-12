@@ -432,7 +432,7 @@ async function mesajGonder() {
   inp.value = '';
   yenile();
 }
-setInterval(yenile, 2500);
+setInterval(yenile, 1000);
 yenile();
 </script>
 </body>
