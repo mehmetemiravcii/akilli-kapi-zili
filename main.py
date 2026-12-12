@@ -47,6 +47,7 @@ for m in [
 AKTIF_MODEL = ADAY_MODELLER[0]
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 24000
+VARSAYILAN_MAX_PCM = 3145728  # 3 MB (~65 saniye kesintisiz 24kHz ses)
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -72,7 +73,7 @@ def ascii_temizle(metin: str) -> str:
     donusum = str.maketrans("çÇğĞıİöÖşŞüÜ", "cCgGiIoOsSuU")
     temiz = metin.translate(donusum)
     temiz = unicodedata.normalize("NFKD", temiz).encode("ascii", "ignore").decode("ascii")
-    return " ".join(temiz.split())[:240]
+    return " ".join(temiz.split())[:420]
 
 
 # ==================== SISTEM DURUMU VE HAREKET GECMISI ====================
@@ -160,7 +161,8 @@ def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes
     return bytes(out_buf)
 
 
-async def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
+async def metni_pcm_yap(metin: str, max_pcm: int = 0) -> bytes:
+    """Metni kesintisiz sekilde RAM uzerinde 24kHz mono PCM ses verisine cevirir."""
     try:
         mp3_buf = bytearray()
         try:
@@ -192,7 +194,6 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
 
 # ==================== GROQ WHISPER + TAVILY CANLI WEB ARAMA (STDLIB) ====================
 async def groq_ses_coz(wav_bytes: bytes) -> str:
-    """GROQ_API_KEY mevcutsa Whisper Large v3 Turbo ile sesi ~0.4 saniyede metne cevirir."""
     if not GROQ_API_KEY:
         return ""
 
@@ -227,7 +228,7 @@ async def groq_ses_coz(wav_bytes: bytes) -> str:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
             if resp.status == 200:
                 veri = json.loads(resp.read().decode("utf-8"))
                 return str(veri.get("text", "")).strip()
@@ -241,7 +242,6 @@ async def groq_ses_coz(wav_bytes: bytes) -> str:
 
 
 async def tavily_web_ara(sorgu: str) -> str:
-    """TAVILY_API_KEY mevcutsa mac skorlari, hava durumu ve guncel haberleri ceker."""
     if not TAVILY_API_KEY or not sorgu:
         return ""
 
@@ -251,7 +251,7 @@ async def tavily_web_ara(sorgu: str) -> str:
             "query": sorgu,
             "search_depth": "basic",
             "include_answer": True,
-            "max_results": 4,
+            "max_results": 5,
         }).encode("utf-8")
 
         req = urllib.request.Request(
@@ -263,16 +263,16 @@ async def tavily_web_ara(sorgu: str) -> str:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
             if resp.status == 200:
                 veri = json.loads(resp.read().decode("utf-8"))
                 parcalar = []
                 ozet = str(veri.get("answer", "")).strip()
                 if ozet:
                     parcalar.append(f"Ozet: {ozet}")
-                for r in veri.get("results", [])[:3]:
+                for r in veri.get("results", [])[:4]:
                     baslik = str(r.get("title", "")).strip()
-                    icerik = str(r.get("content", "")).strip()[:280]
+                    icerik = str(r.get("content", "")).strip()[:350]
                     if icerik:
                         parcalar.append(f"- {baslik}: {icerik}")
                 return "\n".join(parcalar)
@@ -300,7 +300,7 @@ def canli_arama_gerekli_mi(metin: str) -> bool:
     return True
 
 
-# ==================== GEMINI YAPILANDIRILMIS KOMUT + DETAYLI YANIT MOTORU ====================
+# ==================== GEMINI YAPILANDIRILMIS KOMUT + SINIRSIZ YANIT MOTORU ====================
 class SentioKomutYaniti(BaseModel):
     cevap: str
     komut: str
@@ -347,13 +347,11 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
 
     sistem_talimati = (
         f"Sen Sentio adinda akilli kapi zili ve ev asistani robotsun. Su anki tarih ve saat: {tr_tarih_uzun()}. "
-        "Kullaniciya Turkce, akici, dogal ve net yanit ver. Markdown, yildiz, madde isareti veya emoji kullanma. "
-        "KURALLAR: "
-        "1) Kullanici mac skoru, fikstur, puan durumu, hava durumu, haber, doviz veya guncel bir bilgi soruyorsa "
-        "verilen canli arama sonuclarini kullanarak net rakamlarla (skor, gol dakikalari, sicaklik, yagis durumu, tarih) "
-        "3 veya 4 bilgilendirici cumleyle detayli cevap ver. "
-        "2) Gunluk sohbet veya cihaz komutlarinda 1-2 net cumle kur. "
-        "3) komut alanina sadece su degerlerden birini yaz: "
+        "Kullaniciya Turkce, akici, dogal ve eksiksiz yanit ver. Cumle sayisi veya uzunluk kisitlamasi yoktur; "
+        "konuyu yarim birakmadan tam ve doyurucu sekilde acikla. Sesli okunacagi icin markdown, yildiz, madde isareti veya emoji kullanma. "
+        "Mac skoru, fikstur, puan durumu, hava durumu, haber veya guncel bilgi sorulursa canli arama verilerindeki "
+        "tum onemli rakamlari (skor, gol atanlar, dakikalar, sicaklik, nem, ruzgar, tarih) net sekilde aktar. "
+        "komut alanina sadece su degerlerden birini yaz: "
         "FOTO_CEK (kapiya bak, fotograf cek, kim gelmis, kamerayi ac denirse), "
         "MOD_UYKU (uyku moduna gec, uyu, iyi geceler denirse), "
         "MOD_MUTLU (mutlu ol, gulumse, karsilama modunu ac denirse), "
@@ -389,7 +387,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
                             config=types.GenerateContentConfig(
                                 system_instruction=sistem_talimati,
                                 tools=[types.Tool(google_search=types.GoogleSearch())],
-                                temperature=0.3,
+                                temperature=0.35,
                             ),
                         )
                         AKTIF_MODEL = model_adi
@@ -406,7 +404,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
                         system_instruction=sistem_talimati,
                         response_mime_type="application/json",
                         response_schema=SentioKomutYaniti,
-                        temperature=0.35,
+                        temperature=0.4,
                     ),
                 )
                 AKTIF_MODEL = model_adi
@@ -427,7 +425,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
         return "Sesini tam anlayamadim, tekrar soyler misin?", "YOK"
 
     try:
-        cevap, komut = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=24.0)
+        cevap, komut = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=28.0)
         return cevap, komut
     except asyncio.TimeoutError:
         return "Yapay zeka yaniti gecikti, tekrar dener misin?", "YOK"
@@ -455,7 +453,7 @@ async def durum_getir():
 
 
 @app.get("/ses-pcm")
-async def ses_pcm_getir(x_max_pcm: int = Header(default=524288)):
+async def ses_pcm_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
     pcm = durum_state["bekleyen_pcm"]
     durum_state["bekleyen_pcm"] = b""
     durum_state["ses_var"] = False
@@ -502,7 +500,7 @@ async def acil_durum_bildir():
 
 
 @app.post("/sesli-sor")
-async def sesli_sor(request: Request, x_max_pcm: int = Header(default=524288)):
+async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
     ham_pcm = await request.body()
     if len(ham_pcm) < 1600:
         return JSONResponse({"metin": "Ses cok kisa, tusa basili tutup tekrar konus."})
