@@ -37,9 +37,10 @@ EMEKLI_MODELLER = {
 ADAY_MODELLER = []
 for m in [
     ENV_MODEL,
-    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
 ]:
     if m and m not in EMEKLI_MODELLER and m not in ADAY_MODELLER:
@@ -146,7 +147,6 @@ def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
 
 
 def sessizlik_kirp_pcm(pcm_bytes: bytes, esik: int = 180) -> bytes:
-    # Bastaki ve sondaki gereksiz bosluklari kirparak aninda konusma baslangici saglar
     n = len(pcm_bytes) & ~1
     if n < 3200:
         return pcm_bytes[:n]
@@ -165,7 +165,6 @@ def sessizlik_kirp_pcm(pcm_bytes: bytes, esik: int = 180) -> bytes:
             break
         son -= 2
 
-    # 30 ms yumusak pay birak
     bas = max(0, (bas - 960) & ~1)
     son = min(n, (son + 1600) & ~1)
     if son - bas < 1600:
@@ -285,7 +284,7 @@ async def groq_ses_coz(wav_bytes: bytes) -> str:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
+        with urllib.request.urlopen(req, timeout=14.0) as resp:
             if resp.status == 200:
                 veri = json.loads(resp.read().decode("utf-8"))
                 metin = str(veri.get("text", "")).strip()
@@ -343,7 +342,7 @@ async def tavily_web_ara(sorgu: str) -> str:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
             if resp.status == 200:
                 veri = json.loads(resp.read().decode("utf-8"))
                 parcalar = []
@@ -421,7 +420,6 @@ def komutu_uygula(komut: str):
 
 
 def temiz_ses_metni(metin: str) -> str:
-    # Markdown yildizlarini, madde isaretlerini ve fazla bosluklari temizler
     t = re.sub(r"[*_`#>]+", "", metin or "")
     t = re.sub(r"\s+", " ", t).strip()
     return t
@@ -463,7 +461,11 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
 
     def _istek_gonder() -> tuple[str, str, str]:
         global AKTIF_MODEL
-        client = genai.Client(api_key=GEMINI_API_KEY)
+        # Her model denemesi icin en fazla 20 sn bekle; takilirsa sonraki hizli modele gec
+        client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=20000),
+        )
 
         son_hata = None
         for model_adi in ADAY_MODELLER:
@@ -518,7 +520,14 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
                 son_hata = e
                 hata_str = str(e)
                 print(f"[MODEL DENEME {model_adi}] {hata_str}")
-                if any(k in hata_str for k in ["404", "NOT_FOUND", "not found", "429", "RESOURCE_EXHAUSTED", "quota"]):
+                if any(
+                    k in hata_str.lower()
+                    for k in [
+                        "404", "not_found", "not found",
+                        "429", "resource_exhausted", "quota",
+                        "timeout", "timed out", "deadline", "503", "unavailable",
+                    ]
+                ):
                     continue
                 raise
 
@@ -527,9 +536,9 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
         return transkript, "Sesini tam anlayamadım, tekrar söyler misin?", "YOK"
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=28.0)
+        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=50.0)
     except asyncio.TimeoutError:
-        return transkript, "Yapay zeka yanıtı gecikti, tekrar dener misin?", "YOK"
+        return transkript, "Sunucu şu an çok yoğun görünüyor, biraz sonra tekrar sorar mısın?", "YOK"
     except Exception as e:
         hata_metni = str(e)
         print(f"[GEMINI HATA] {hata_metni}")
@@ -537,7 +546,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
             return transkript, "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
         if "429" in hata_metni or "RESOURCE_EXHAUSTED" in hata_metni or "quota" in hata_metni.lower():
             return transkript, "Gemini kullanım kotası doldu, biraz sonra tekrar dene.", "YOK"
-        return transkript, "Yapay zeka bağlantısında sorun oluştu, tekrar sor.", "YOK"
+        return transkript, "Bağlantıda anlık bir aksaklık oldu, tekrar sorar mısın?", "YOK"
 
 
 # ==================== ESP32-S3 UC NOKTALARI ====================
