@@ -1,21 +1,22 @@
 import asyncio
-import base64
 import io
-import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unicodedata
-import urllib.error
-import urllib.request
 import wave
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
+from google import genai
+from google.genai import types
 
 app = FastAPI(title="Sentio Akilli Kapi Zili")
 
+# ==================== ORTAM DEGISKENLERI ====================
+# Render -> Environment -> GEMINI_API_KEY uzerinden okunur
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
@@ -27,7 +28,7 @@ def tr_saat() -> str:
 
 
 def tr_tam_zaman() -> str:
-    return datetime.now(TR_TZ).strftime("%d.%m %H:%M:%S")
+    return datetime.now(TR_TZ).strftime("%d.%m.%Y %H:%M:%S")
 
 
 def ascii_temizle(metin: str) -> str:
@@ -37,15 +38,16 @@ def ascii_temizle(metin: str) -> str:
     return " ".join(temiz.split())[:180]
 
 
+# ==================== SISTEM DURUMU VE HAREKET GECMISI ====================
 durum_state = {
     "id": 1,
-    "tur": "HAZIR",
-    "ifade": "NORMAL",
+    "tur": "HAZIR",       # HAZIR | ZIL | ACIL | NORMAL
+    "ifade": "NORMAL",    # NORMAL | MUTLU | UYKU
     "metin": "Dinlemek icin tusa basili tutun",
     "ses_var": False,
     "bekleyen_pcm": b"",
     "son_olay_zamani": "",
-    "hareketler": [],
+    "hareketler": [],     # {"zaman": "...", "tur": "...", "aciklama": "..."}
 }
 
 kamera_state = {
@@ -55,10 +57,16 @@ kamera_state = {
 }
 
 
-def hareket_ekle(aciklama: str):
-    kayit = f"[{tr_tam_zaman()}] {aciklama}"
-    durum_state["hareketler"].insert(0, kayit)
-    del durum_state["hareketler"][5:]
+def hareket_ekle(tur: str, aciklama: str):
+    durum_state["hareketler"].insert(
+        0,
+        {
+            "zaman": tr_tam_zaman(),
+            "tur": tur,
+            "aciklama": aciklama,
+        },
+    )
+    del durum_state["hareketler"][25:]
 
 
 def durum_guncelle(
@@ -82,6 +90,7 @@ def durum_guncelle(
         durum_state["ses_var"] = False
 
 
+# ==================== SES DONUSUMU VE GEMINI AI ====================
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -92,7 +101,22 @@ def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
+def mp3_to_pcm_pyav(mp3_yol: str) -> bytes:
+    import av
+
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+    out_buf = bytearray()
+    with av.open(mp3_yol) as container:
+        for frame in container.decode(audio=0):
+            for resampled in resampler.resample(frame):
+                out_buf.extend(resampled.to_ndarray().tobytes())
+    return bytes(out_buf)
+
+
 def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
+    """Metni gTTS ile MP3'e, ardindan ffmpeg veya PyAV ile 16kHz 16-bit mono PCM'e cevirir."""
+    mp3_yol = ""
+    pcm_yol = ""
     try:
         from gtts import gTTS
 
@@ -103,83 +127,95 @@ def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
         tts = gTTS(text=metin, lang="tr")
         tts.save(mp3_yol)
 
-        cmd = [
-            "ffmpeg", "-y", "-i", mp3_yol,
-            "-f", "s16le", "-acodec", "pcm_s16le",
-            "-ar", "16000", "-ac", "1", pcm_yol,
-        ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-
         pcm_veri = b""
-        if os.path.exists(pcm_yol):
-            with open(pcm_yol, "rb") as f:
-                pcm_veri = f.read()
+        if shutil.which("ffmpeg"):
+            cmd = [
+                "ffmpeg", "-y", "-i", mp3_yol,
+                "-f", "s16le", "-acodec", "pcm_s16le",
+                "-ar", "16000", "-ac", "1", pcm_yol,
+            ]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            if os.path.exists(pcm_yol):
+                with open(pcm_yol, "rb") as f:
+                    pcm_veri = f.read()
 
-        for yol in (mp3_yol, pcm_yol):
-            if os.path.exists(yol):
-                os.remove(yol)
+        if not pcm_veri:
+            pcm_veri = mp3_to_pcm_pyav(mp3_yol)
 
         if max_pcm > 0 and len(pcm_veri) > max_pcm:
             pcm_veri = pcm_veri[: (max_pcm & ~1)]
         return pcm_veri
-    except Exception:
+    except Exception as e:
+        print(f"[TTS HATA] {e}")
         return b""
+    finally:
+        for yol in (mp3_yol, pcm_yol):
+            if yol and os.path.exists(yol):
+                try:
+                    os.remove(yol)
+                except OSError:
+                    pass
 
 
 async def gemini_sesli_yanitla(wav_bytes: bytes) -> str:
     if not GEMINI_API_KEY:
-        return "Sunucuda Gemini API anahtari tanimli degil."
+        return "Render uzerinde GEMINI_API_KEY tanimli degil."
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    b64_audio = base64.b64encode(wav_bytes).decode("ascii")
-
-    payload = {
-        "systemInstruction": {
-            "parts": [
-                {
-                    "text": (
-                        "Sen Sentio adinda akilli kapi zili ve ev asistani robotsun. "
-                        "Kullanicinin sesli sorusuna Turkce, dogal, samimi ve en fazla 2 kisa cumleyle net yanit ver. "
-                        "Markdown, yildiz veya emoji kullanma."
-                    )
-                }
-            ]
-        },
-        "contents": [
-            {
-                "parts": [
-                    {"inlineData": {"mimeType": "audio/wav", "data": b64_audio}},
-                    {"text": "Bu ses kaydindaki soruyu veya istegi yanitla."},
-                ]
-            }
-        ],
-    }
+    sistem_talimati = (
+        "Sen Sentio adinda akilli kapi zili ve ev asistani robotsun. "
+        "Kullanicinin sesli sorusuna Turkce, dogal, samimi ve en fazla 2 kisa cumleyle net yanit ver. "
+        "Markdown, yildiz veya emoji kullanma."
+    )
 
     def _istek_gonder() -> str:
-        govde = json.dumps(payload).encode("utf-8")
-        istek = urllib.request.Request(
-            url,
-            data=govde,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(istek, timeout=25) as yanit:
-            if yanit.status != 200:
-                return "Su an yanit olusturamiyorum, tekrar dener misin?"
-            data = json.loads(yanit.read().decode("utf-8"))
-            adaylar = data.get("candidates", [])
-            if not adaylar:
-                return "Sesini tam anlayamadim, tekrar soyler misin?"
-            parcalar = adaylar[0].get("content", {}).get("parts", [])
-            cevap = "".join(p.get("text", "") for p in parcalar).strip()
-            return cevap if cevap else "Sesini tam anlayamadim, tekrar soyler misin?"
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        ses_parcasi = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
+
+        try:
+            yanit = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[ses_parcasi, "Bu ses kaydindaki soruyu veya istegi yanitla."],
+                config=types.GenerateContentConfig(
+                    system_instruction=sistem_talimati,
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                    temperature=0.6,
+                ),
+            )
+        except Exception as ilk_hata:
+            # Secilen model thinking_config desteklemiyorsa standart yapilandirmayla dene
+            if "thinking" in str(ilk_hata).lower():
+                yanit = client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=[ses_parcasi, "Bu ses kaydindaki soruyu veya istegi yanitla."],
+                    config=types.GenerateContentConfig(
+                        system_instruction=sistem_talimati,
+                        temperature=0.6,
+                    ),
+                )
+            else:
+                raise
+
+        cevap = (yanit.text or "").strip()
+        return cevap if cevap else "Sesini tam anlayamadim, tekrar soyler misin?"
 
     try:
-        return await asyncio.to_thread(_istek_gonder)
-    except Exception:
-        return "Baglanti gecikti, lutfen tekrar sor."
+        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=28.0)
+    except asyncio.TimeoutError:
+        print("[GEMINI HATA] 28 saniye zaman asimi")
+        return "Yapay zeka yaniti gecikti, tekrar sor."
+    except Exception as e:
+        hata_metni = str(e)
+        print(f"[GEMINI HATA] {hata_metni}")
+        if "API_KEY_INVALID" in hata_metni or "403" in hata_metni or "API key" in hata_metni:
+            return "Gemini API anahtari gecersiz, Render ayarindan yeni anahtar gir."
+        if "429" in hata_metni or "RESOURCE_EXHAUSTED" in hata_metni or "quota" in hata_metni.lower():
+            return "Gemini kullanim kotasi doldu, biraz sonra tekrar sor."
+        if "404" in hata_metni or "not found" in hata_metni.lower():
+            return "Secilen Gemini modeli bulunamadi."
+        return "Yapay zeka baglanti hatasi verdi, tekrar sor."
 
 
+# ==================== ESP32-S3 UC NOKTALARI ====================
 @app.get("/durum")
 async def durum_getir():
     return {
@@ -218,11 +254,11 @@ async def ses_pcm_getir(x_max_pcm: int = Header(default=524288)):
 @app.post("/zil")
 async def kapi_zili_bildir():
     durum_state["son_olay_zamani"] = tr_tam_zaman()
-    hareket_ekle("Kapı zili çaldı")
+    hareket_ekle("ZIL", "Kapı zili çaldı (Dış ünite)")
     durum_guncelle(
         tur="ZIL",
         ifade="MUTLU",
-        metin=f"Kapida misafir var! ({durum_state['son_olay_zamani']})",
+        metin=f"Kapida misafir var! ({tr_saat()})",
     )
     return {"ok": True, "tur": "ZIL", "saat": durum_state["son_olay_zamani"]}
 
@@ -230,11 +266,11 @@ async def kapi_zili_bildir():
 @app.post("/acil")
 async def acil_durum_bildir():
     durum_state["son_olay_zamani"] = tr_tam_zaman()
-    hareket_ekle("ACİL DURUM yardım çağrısı!")
+    hareket_ekle("ACIL", "ACİL DURUM yardım çağrısı tetiklendi!")
     durum_guncelle(
         tur="ACIL",
         ifade="NORMAL",
-        metin=f"ACIL DURUM YARDIM CAGRISI! ({durum_state['son_olay_zamani']})",
+        metin=f"ACIL DURUM YARDIM CAGRISI! ({tr_saat()})",
     )
     return {"ok": True, "tur": "ACIL", "saat": durum_state["son_olay_zamani"]}
 
@@ -247,13 +283,13 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=524288)):
 
     wav_veri = pcm_to_wav(ham_pcm, 16000)
     cevap = await gemini_sesli_yanitla(wav_veri)
-    hareket_ekle(f"Sesli Asistan: {cevap[:60]}")
+    hareket_ekle("AI", f"Sesli Asistan: {cevap}")
 
     durum_state["tur"] = "HAZIR"
     durum_state["ifade"] = "NORMAL"
     durum_state["metin"] = "Dinlemek icin tusa basili tutun"
 
-    yanit_pcm = metni_pcm_yap(cevap, max_pcm=x_max_pcm)
+    yanit_pcm = await asyncio.to_thread(metni_pcm_yap, cevap, x_max_pcm)
     if yanit_pcm:
         return Response(
             content=yanit_pcm,
@@ -268,6 +304,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=524288)):
     return JSONResponse({"metin": cevap})
 
 
+# ==================== ESP32-CAM UC NOKTALARI ====================
 @app.post("/kamera-yukle")
 async def kamera_yukle(request: Request):
     veri = await request.body()
@@ -276,7 +313,7 @@ async def kamera_yukle(request: Request):
     kamera_state["jpeg"] = veri
     kamera_state["saat"] = tr_tam_zaman()
     kamera_state["istek"] = False
-    hareket_ekle("Kapı kamerası görüntü yakaladı")
+    hareket_ekle("KAMERA", f"Kapı kamerası fotoğraf çekti ({len(veri) // 1024} KB)")
     return {"ok": True, "boyut": len(veri), "saat": kamera_state["saat"]}
 
 
@@ -294,6 +331,7 @@ async def son_fotograf():
 @app.post("/kamera-istek")
 async def kamera_istek_olustur():
     kamera_state["istek"] = True
+    hareket_ekle("PANEL", "Web panelinden anlık fotoğraf istendi")
     return {"ok": True, "istek": True}
 
 
@@ -302,6 +340,7 @@ async def kamera_istek_durum():
     return {"istek": kamera_state["istek"], "son_saat": kamera_state["saat"]}
 
 
+# ==================== WEB KONTROL PANELI UC NOKTALARI ====================
 @app.post("/panel-sifirla")
 async def panel_sifirla():
     durum_guncelle(
@@ -312,15 +351,33 @@ async def panel_sifirla():
     return {"ok": True}
 
 
+@app.post("/panel-ifade")
+async def panel_ifade_ayarla(request: Request):
+    veri = await request.json()
+    yeni_ifade = str(veri.get("ifade", "NORMAL")).upper()
+    yeni_tur = str(veri.get("tur", "HAZIR")).upper()
+    metin = str(veri.get("metin", "")).strip() or "Dinlemek icin tusa basili tutun"
+
+    hareket_ekle("MOD", f"Ekran modu değiştirildi: {yeni_tur} / {yeni_ifade}")
+    durum_guncelle(tur=yeni_tur, ifade=yeni_ifade, metin=metin)
+    return {"ok": True}
+
+
 @app.post("/panel-mesaj")
 async def panel_mesaj_gonder(request: Request):
     veri = await request.json()
     metin = str(veri.get("metin", "")).strip()
     if not metin:
         return {"ok": False}
-    hareket_ekle(f"Panel Mesajı: {metin[:50]}")
-    pcm = metni_pcm_yap(metin)
+    hareket_ekle("DUYURU", f"Sesli duyuru gönderildi: \"{metin}\"")
+    pcm = await asyncio.to_thread(metni_pcm_yap, metin)
     durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=metin, ses_pcm=pcm)
+    return {"ok": True}
+
+
+@app.post("/panel-hareket-temizle")
+async def panel_hareket_temizle():
+    durum_state["hareketler"].clear()
     return {"ok": True}
 
 
@@ -329,10 +386,13 @@ async def panel_durum():
     return {
         "saat": tr_tam_zaman(),
         "tur": durum_state["tur"],
+        "ifade": durum_state["ifade"],
         "metin": durum_state["metin"],
         "olay_saat": durum_state["son_olay_zamani"],
         "foto_var": len(kamera_state["jpeg"]) > 0,
         "foto_saat": kamera_state["saat"],
+        "api_hazir": bool(GEMINI_API_KEY),
+        "model": GEMINI_MODEL,
         "hareketler": durum_state["hareketler"],
     }
 
@@ -344,89 +404,343 @@ async def ana_sayfa():
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Sentio Akilli Kapi Zili</title>
+<title>Sentio Akıllı Kapı Zili &amp; Ev Asistanı</title>
 <style>
-  body { font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3; margin: 0; padding: 18px; }
-  .wrap { max-width: 680px; margin: 0 auto; }
-  .card { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
-  .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .badge { padding: 6px 12px; border-radius: 999px; font-weight: 700; font-size: 13px; background: #1f6feb; }
-  .badge.ZIL { background: #d29922; color: #000; }
-  .badge.ACIL { background: #da3633; color: #fff; }
-  .badge.HAZIR { background: #238636; color: #fff; }
-  img { width: 100%; border-radius: 8px; background: #010409; min-height: 240px; object-fit: contain; margin-top: 10px; }
-  button { background: #238636; color: #fff; border: none; padding: 10px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; }
-  button.sec { background: #30363d; }
-  input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #fff; }
-  ul.log { list-style: none; padding: 0; margin: 8px 0 0 0; font-size: 13px; color: #c9d1d9; }
-  ul.log li { padding: 6px 0; border-bottom: 1px solid #21262d; }
-  ul.log li:last-child { border-bottom: none; }
+  :root {
+    --bg: #0b0f17;
+    --card: #131926;
+    --card-2: #192132;
+    --border: #263044;
+    --text: #e6edf7;
+    --muted: #8b98b0;
+    --cyan: #06b6d4;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --blue: #3b82f6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    margin: 0;
+    padding: 16px;
+  }
+  .container { max-width: 1080px; margin: 0 auto; }
+  .topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 18px;
+    margin-bottom: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-dot {
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--cyan); box-shadow: 0 0 12px var(--cyan);
+  }
+  .brand h1 { font-size: 18px; margin: 0; letter-spacing: 0.3px; }
+  .status-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pill {
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    background: var(--card-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.HAZIR { background: rgba(16,185,129,0.15); color: #34d399; border-color: rgba(16,185,129,0.4); }
+  .pill.ZIL { background: rgba(245,158,11,0.18); color: #fbbf24; border-color: rgba(245,158,11,0.5); }
+  .pill.ACIL { background: rgba(239,68,68,0.2); color: #f87171; border-color: rgba(239,68,68,0.5); }
+  .pill.ai-ok { color: #38bdf8; border-color: rgba(56,189,248,0.35); }
+  .pill.ai-err { color: #f87171; border-color: rgba(248,113,113,0.45); }
+
+  .grid {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 16px;
+  }
+  @media (max-width: 820px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card-head h2 { font-size: 15px; margin: 0; color: #f1f5f9; }
+  .sub { font-size: 12px; color: var(--muted); }
+
+  .cam-box {
+    position: relative;
+    background: #070a10;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    min-height: 260px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .cam-box img {
+    width: 100%;
+    max-height: 360px;
+    object-fit: contain;
+    display: block;
+  }
+  .cam-empty {
+    position: absolute;
+    color: var(--muted);
+    font-size: 13px;
+    text-align: center;
+    padding: 20px;
+  }
+
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  button {
+    background: var(--card-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 9px 13px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: 0.15s ease;
+  }
+  button:hover { border-color: var(--cyan); background: #1e293b; }
+  button.primary { background: #0284c7; border-color: #0369a1; color: #fff; }
+  button.primary:hover { background: #0369a1; }
+  button.success { background: #059669; border-color: #047857; color: #fff; }
+  button.success:hover { background: #047857; }
+  button.danger { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+  button.danger:hover { background: rgba(239,68,68,0.28); }
+  button.sm { padding: 6px 10px; font-size: 12px; }
+
+  .input-group { display: flex; gap: 8px; margin-bottom: 10px; }
+  input {
+    flex: 1;
+    background: #0b0f17;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    color: var(--text);
+    font-size: 13px;
+  }
+  input:focus { outline: none; border-color: var(--cyan); }
+
+  .active-msg {
+    background: var(--card-2);
+    border-left: 3px solid var(--cyan);
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    margin-bottom: 12px;
+    color: #dbeafe;
+  }
+
+  .log-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    max-height: 430px;
+    overflow-y: auto;
+  }
+  .log-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .log-item:last-child { border-bottom: none; }
+  .tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 3px 7px;
+    border-radius: 6px;
+    min-width: 56px;
+    text-align: center;
+    background: #1e293b;
+    color: #94a3b8;
+  }
+  .tag.ZIL { background: rgba(245,158,11,0.2); color: #fbbf24; }
+  .tag.ACIL { background: rgba(239,68,68,0.2); color: #f87171; }
+  .tag.AI { background: rgba(6,182,212,0.2); color: #22d3ee; }
+  .tag.KAMERA { background: rgba(59,130,246,0.2); color: #60a5fa; }
+  .tag.DUYURU { background: rgba(16,185,129,0.2); color: #34d399; }
+  .log-body { flex: 1; }
+  .log-time { font-size: 11px; color: var(--muted); margin-top: 2px; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="card">
-    <div class="row">
-      <h2 style="margin:0">Sentio Akilli Kapi Zili</h2>
-      <span id="durumBadge" class="badge HAZIR">HAZIR</span>
+<div class="container">
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>SENTIO Kontrol Merkezi</h1>
+        <div class="sub" id="saatBilgi">Sunucu saati yükleniyor...</div>
+      </div>
     </div>
-    <p id="durumMetin" style="color:#8b949e;margin:10px 0">Yukleniyor...</p>
-    <div class="row">
-      <button class="sec" onclick="sifirla()">Uyariyi Sifirla</button>
-      <span id="saatBilgi" style="font-size:13px;color:#8b949e"></span>
+    <div class="status-group">
+      <span id="aiBadge" class="pill ai-ok">AI: Kontrol ediliyor</span>
+      <span id="durumBadge" class="pill HAZIR">HAZIR</span>
     </div>
   </div>
 
-  <div class="card">
-    <h3 style="margin-top:0">Son Hareketler</h3>
-    <ul id="hareketListe" class="log"><li>Henuz hareket yok</li></ul>
-  </div>
+  <div class="grid">
+    <!-- SOL KOLON: KAMERA + SESLI DUYURU + ROBOT MODU -->
+    <div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Canlı Kapı Kamerası</h2>
+            <div class="sub" id="fotoSaat">Henüz görüntü alınmadı</div>
+          </div>
+          <div class="btn-row">
+            <button class="primary sm" onclick="fotoIste()">Anlık Fotoğraf Çek</button>
+            <a href="/son-fotograf" target="_blank" style="text-decoration:none">
+              <button class="sm" type="button">Tam Boy Aç</button>
+            </a>
+          </div>
+        </div>
+        <div class="cam-box">
+          <div class="cam-empty" id="camEmpty">Zile basıldığında veya fotoğraf istendiğinde görüntü burada görünür.</div>
+          <img id="kamImg" src="/son-fotograf"
+               onload="this.style.display='block'; document.getElementById('camEmpty').style.display='none';"
+               onerror="this.style.display='none'; document.getElementById('camEmpty').style.display='block';" />
+        </div>
+      </div>
 
-  <div class="card">
-    <div class="row">
-      <h3 style="margin:0">Kapi Kamerasi</h3>
-      <button onclick="fotoIste()">Anlik Fotograf Cek</button>
+      <div class="card">
+        <div class="card-head">
+          <h2>İç Üniteye Sesli Duyuru Gönder</h2>
+          <span class="sub">Hoparlörden sesli okunur</span>
+        </div>
+        <div class="input-group">
+          <input id="msgInput" placeholder="Örn: Kargoyu kapının önüne bırakabilirsiniz..." onkeydown="if(event.key==='Enter') mesajGonder()" />
+          <button class="success" onclick="mesajGonder()">Seslendir</button>
+        </div>
+        <div class="btn-row">
+          <button class="sm" onclick="hizliMesaj('Hoş geldiniz, hemen kapıyı açıyorum.')">Hoş geldiniz</button>
+          <button class="sm" onclick="hizliMesaj('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.')">Kargoyu bırakın</button>
+          <button class="sm" onclick="hizliMesaj('Şu an müsait değilim, lütfen daha sonra tekrar geliniz.')">Müsait değilim</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Sentio Robot Yüzü &amp; Durum Kontrolü</h2>
+          <button class="sm" onclick="sifirla()">Uyarıyı Sıfırla</button>
+        </div>
+        <div class="active-msg" id="durumMetin">Sistem durumu yükleniyor...</div>
+        <div class="btn-row">
+          <button class="sm" onclick="modAyarla('HAZIR','NORMAL','Dinlemek icin tusa basili tutun')">Normal Yüz</button>
+          <button class="sm" onclick="modAyarla('HAZIR','MUTLU','Hos geldiniz!')">Misafir Karşılama</button>
+          <button class="sm" onclick="modAyarla('HAZIR','UYKU','Uyku modu aktif')">Uyku Modu</button>
+          <button class="sm danger" onclick="modAyarla('ACIL','NORMAL','ACIL DURUM YARDIM CAGRISI!')">Acil Durum Ekranı</button>
+        </div>
+      </div>
     </div>
-    <p id="fotoSaat" style="font-size:13px;color:#8b949e;margin:6px 0">Henuz fotograf yok</p>
-    <img id="kamImg" src="/son-fotograf" onerror="this.style.opacity=0.25" onload="this.style.opacity=1" />
-  </div>
 
-  <div class="card">
-    <h3 style="margin-top:0">Ic Uniteye Sesli Mesaj Gonder</h3>
-    <div class="row">
-      <input id="msgInput" placeholder="Ornek: Kargoyu kapiya birakabilirsiniz" />
-      <button onclick="mesajGonder()">Gonder</button>
+    <!-- SAG KOLON: SON HAREKETLER -->
+    <div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Son Hareketler</h2>
+            <div class="sub">Zil, kamera, sesli asistan ve panel kayıtları</div>
+          </div>
+          <button class="sm danger" onclick="hareketTemizle()">Temizle</button>
+        </div>
+        <ul id="hareketListe" class="log-list">
+          <li class="log-item"><span class="sub">Henüz hareket kaydı bulunmuyor.</span></li>
+        </ul>
+      </div>
     </div>
   </div>
 </div>
+
 <script>
 let sonFotoSaat = "";
+
 async function yenile() {
-  const r = await fetch('/panel-durum');
-  const d = await r.json();
-  const b = document.getElementById('durumBadge');
-  b.textContent = d.tur;
-  b.className = 'badge ' + d.tur;
-  document.getElementById('durumMetin').textContent = d.metin;
-  document.getElementById('saatBilgi').textContent = 'Sunucu Saati: ' + d.saat;
-  const ul = document.getElementById('hareketListe');
-  if (d.hareketler && d.hareketler.length > 0) {
-    ul.innerHTML = d.hareketler.map(x => '<li>' + x + '</li>').join('');
-  }
-  if (d.foto_var && d.foto_saat !== sonFotoSaat) {
-    sonFotoSaat = d.foto_saat;
-    document.getElementById('fotoSaat').textContent = 'Son Cekim: ' + d.foto_saat;
-    document.getElementById('kamImg').src = '/son-fotograf?t=' + Date.now();
-  }
+  try {
+    const r = await fetch('/panel-durum');
+    const d = await r.json();
+
+    const badge = document.getElementById('durumBadge');
+    badge.textContent = d.tur + ' (' + d.ifade + ')';
+    badge.className = 'pill ' + d.tur;
+
+    const aiBadge = document.getElementById('aiBadge');
+    if (d.api_hazir) {
+      aiBadge.textContent = 'AI Hazır (' + d.model + ')';
+      aiBadge.className = 'pill ai-ok';
+    } else {
+      aiBadge.textContent = 'AI Anahtarı Eksik!';
+      aiBadge.className = 'pill ai-err';
+    }
+
+    document.getElementById('saatBilgi').textContent = 'Sunucu Saati: ' + d.saat;
+    document.getElementById('durumMetin').textContent = 'Ekran Mesajı: ' + d.metin;
+
+    const ul = document.getElementById('hareketListe');
+    if (d.hareketler && d.hareketler.length > 0) {
+      ul.innerHTML = d.hareketler.map(h => `
+        <li class="log-item">
+          <span class="tag ${h.tur}">${h.tur}</span>
+          <div class="log-body">
+            <div>${h.aciklama}</div>
+            <div class="log-time">${h.zaman}</div>
+          </div>
+        </li>
+      `).join('');
+    } else {
+      ul.innerHTML = '<li class="log-item"><span class="sub">Henüz hareket kaydı bulunmuyor.</span></li>';
+    }
+
+    if (d.foto_var && d.foto_saat !== sonFotoSaat) {
+      sonFotoSaat = d.foto_saat;
+      document.getElementById('fotoSaat').textContent = 'Son Çekim: ' + d.foto_saat;
+      document.getElementById('kamImg').src = '/son-fotograf?t=' + Date.now();
+    }
+  } catch (e) {}
 }
+
 async function fotoIste() {
   await fetch('/kamera-istek', { method: 'POST' });
-  document.getElementById('fotoSaat').textContent = 'Kameraya komut gonderildi, bekleniyor...';
+  document.getElementById('fotoSaat').textContent = 'Kameraya çekim komutu gönderildi, bekleniyor...';
+  yenile();
 }
+
 async function sifirla() {
   await fetch('/panel-sifirla', { method: 'POST' });
   yenile();
 }
+
+async function modAyarla(tur, ifade, metin) {
+  await fetch('/panel-ifade', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tur, ifade, metin })
+  });
+  yenile();
+}
+
 async function mesajGonder() {
   const inp = document.getElementById('msgInput');
   if (!inp.value.trim()) return;
@@ -438,7 +752,22 @@ async function mesajGonder() {
   inp.value = '';
   yenile();
 }
-setInterval(yenile, 1000);
+
+async function hizliMesaj(metin) {
+  await fetch('/panel-mesaj', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ metin })
+  });
+  yenile();
+}
+
+async function hareketTemizle() {
+  await fetch('/panel-hareket-temizle', { method: 'POST' });
+  yenile();
+}
+
+setInterval(yenile, 1500);
 yenile();
 </script>
 </body>
