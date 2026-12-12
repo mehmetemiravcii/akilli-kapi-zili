@@ -2,7 +2,7 @@ import asyncio
 import io
 import json
 import os
-import unicodedata
+import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -46,8 +46,8 @@ for m in [
 
 AKTIF_MODEL = ADAY_MODELLER[0]
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
-TTS_SAMPLE_RATE = 24000
-VARSAYILAN_MAX_PCM = 3145728  # 3 MB (~65 saniye kesintisiz 24kHz ses)
+TTS_SAMPLE_RATE = 16000
+VARSAYILAN_MAX_PCM = 2621440  # ~80 saniye 16kHz kesintisiz ses
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -62,18 +62,16 @@ def tr_tam_zaman() -> str:
 
 def tr_tarih_uzun() -> str:
     aylar = [
-        "", "Ocak", "Subat", "Mart", "Nisan", "Mayis", "Haziran",
-        "Temmuz", "Agustos", "Eylul", "Ekim", "Kasim", "Aralik",
+        "", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+        "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
     ]
     simdi = datetime.now(TR_TZ)
     return f"{simdi.day} {aylar[simdi.month]} {simdi.year}, saat {simdi.strftime('%H:%M')}"
 
 
-def ascii_temizle(metin: str) -> str:
-    donusum = str.maketrans("çÇğĞıİöÖşŞüÜ", "cCgGiIoOsSuU")
-    temiz = metin.translate(donusum)
-    temiz = unicodedata.normalize("NFKD", temiz).encode("ascii", "ignore").decode("ascii")
-    return " ".join(temiz.split())[:420]
+def header_metin_kodla(metin: str) -> str:
+    temiz = " ".join(metin.split())[:320]
+    return urllib.parse.quote(temiz, safe=" .,!?:-_()")
 
 
 # ==================== SISTEM DURUMU VE HAREKET GECMISI ====================
@@ -81,7 +79,7 @@ durum_state = {
     "id": 1,
     "tur": "HAZIR",
     "ifade": "NORMAL",
-    "metin": "Dinlemek icin tusa basili tutun",
+    "metin": "Dinlemek için tuşa basılı tutun",
     "ses_var": False,
     "bekleyen_pcm": b"",
     "son_olay_zamani": "",
@@ -162,11 +160,10 @@ def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes
 
 
 async def metni_pcm_yap(metin: str, max_pcm: int = 0) -> bytes:
-    """Metni kesintisiz sekilde RAM uzerinde 24kHz mono PCM ses verisine cevirir."""
     try:
         mp3_buf = bytearray()
         try:
-            communicate = edge_tts.Communicate(metin, TTS_SES_ADI, rate="+6%")
+            communicate = edge_tts.Communicate(metin, TTS_SES_ADI, rate="+4%")
             async for parca in communicate.stream():
                 if parca["type"] == "audio":
                     mp3_buf.extend(parca["data"])
@@ -192,7 +189,7 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0) -> bytes:
         return b""
 
 
-# ==================== GROQ WHISPER + TAVILY CANLI WEB ARAMA (STDLIB) ====================
+# ==================== GROQ WHISPER + TAVILY CANLI WEB ARAMA ====================
 async def groq_ses_coz(wav_bytes: bytes) -> str:
     if not GROQ_API_KEY:
         return ""
@@ -269,7 +266,7 @@ async def tavily_web_ara(sorgu: str) -> str:
                 parcalar = []
                 ozet = str(veri.get("answer", "")).strip()
                 if ozet:
-                    parcalar.append(f"Ozet: {ozet}")
+                    parcalar.append(f"Özet: {ozet}")
                 for r in veri.get("results", [])[:4]:
                     baslik = str(r.get("title", "")).strip()
                     icerik = str(r.get("content", "")).strip()[:350]
@@ -300,7 +297,7 @@ def canli_arama_gerekli_mi(metin: str) -> bool:
     return True
 
 
-# ==================== GEMINI YAPILANDIRILMIS KOMUT + SINIRSIZ YANIT MOTORU ====================
+# ==================== GEMINI YAPILANDIRILMIS KOMUT + TAM TURKCE YANIT MOTORU ====================
 class SentioKomutYaniti(BaseModel):
     cevap: str
     komut: str
@@ -315,21 +312,21 @@ def komutu_uygula(komut: str):
         durum_guncelle(tur="HAZIR", ifade="UYKU", metin="Uyku modu aktif")
         hareket_ekle("KOMUT", "Sesli komutla UYKU moduna geçildi")
     elif k == "MOD_MUTLU":
-        durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Hos geldiniz!")
+        durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Hoş geldiniz!")
         hareket_ekle("KOMUT", "Sesli komutla MUTLU / Karşılama moduna geçildi")
     elif k == "MOD_NORMAL":
-        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek icin tusa basili tutun")
+        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
         hareket_ekle("KOMUT", "Sesli komutla NORMAL moda dönüldü")
     elif k == "ZIL_CAL":
         durum_state["son_olay_zamani"] = tr_tam_zaman()
-        durum_guncelle(tur="ZIL", ifade="MUTLU", metin=f"Kapida misafir var! ({tr_saat()})")
+        durum_guncelle(tur="ZIL", ifade="MUTLU", metin=f"Kapıda misafir var! ({tr_saat()})")
         hareket_ekle("KOMUT", "Sesli komutla kapı zili tetiklendi")
     elif k == "ACIL_DURUM":
         durum_state["son_olay_zamani"] = tr_tam_zaman()
-        durum_guncelle(tur="ACIL", ifade="NORMAL", metin=f"ACIL DURUM YARDIM CAGRISI! ({tr_saat()})")
+        durum_guncelle(tur="ACIL", ifade="NORMAL", metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})")
         hareket_ekle("KOMUT", "Sesli komutla ACİL DURUM tetiklendi!")
     elif k == "SIFIRLA":
-        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek icin tusa basili tutun")
+        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
         hareket_ekle("KOMUT", "Sesli komutla uyarılar sıfırlandı")
 
 
@@ -337,7 +334,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
     global AKTIF_MODEL
 
     if not GEMINI_API_KEY:
-        return "Render ayarlarinda GEMINI_API_KEY tanimli degil.", "YOK"
+        return "Render ayarlarında GEMINI_API_KEY tanımlı değil.", "YOK"
 
     transkript = await groq_ses_coz(wav_bytes)
     web_baglam = ""
@@ -346,20 +343,22 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
         web_baglam = await tavily_web_ara(f"{transkript} {tr_tarih_uzun()}")
 
     sistem_talimati = (
-        f"Sen Sentio adinda akilli kapi zili ve ev asistani robotsun. Su anki tarih ve saat: {tr_tarih_uzun()}. "
-        "Kullaniciya Turkce, akici, dogal ve eksiksiz yanit ver. Cumle sayisi veya uzunluk kisitlamasi yoktur; "
-        "konuyu yarim birakmadan tam ve doyurucu sekilde acikla. Sesli okunacagi icin markdown, yildiz, madde isareti veya emoji kullanma. "
-        "Mac skoru, fikstur, puan durumu, hava durumu, haber veya guncel bilgi sorulursa canli arama verilerindeki "
-        "tum onemli rakamlari (skor, gol atanlar, dakikalar, sicaklik, nem, ruzgar, tarih) net sekilde aktar. "
-        "komut alanina sadece su degerlerden birini yaz: "
-        "FOTO_CEK (kapiya bak, fotograf cek, kim gelmis, kamerayi ac denirse), "
-        "MOD_UYKU (uyku moduna gec, uyu, iyi geceler denirse), "
-        "MOD_MUTLU (mutlu ol, gulumse, karsilama modunu ac denirse), "
-        "MOD_NORMAL (normal moda don, uyan, hazir ol denirse), "
-        "ZIL_CAL (zili cal, kapi zilini test et denirse), "
-        "ACIL_DURUM (acil durum baslat, yardim cagir denirse), "
-        "SIFIRLA (alarmi kapat, uyariyi sustur, sifirla denirse), "
-        "YOK (diger tum soru ve sohbetler icin)."
+        f"Sen Sentio adında akıllı kapı zili ve ev asistanı robotsun. Şu anki tarih ve saat: {tr_tarih_uzun()}. "
+        "Kullanıcıya Türkçe dil bilgisi ve imla kurallarına tam uyarak akıcı, doğal ve eksiksiz yanıt ver. "
+        "Tüm kelimelerde ç, ğ, ı, İ, ö, ş, ü harflerini eksiksiz ve doğru kullan; kesinlikle İngilizce karakterlere dönüştürme. "
+        "Cümle sayısı veya uzunluk kısıtlaması yoktur; konuyu yarım bırakmadan doyurucu şekilde açıkla. "
+        "Sesli okunacağı için markdown, yıldız, madde işareti veya emoji kullanma. "
+        "Maç skoru, fikstür, puan durumu, hava durumu, haber veya güncel bilgi sorulursa canlı arama verilerindeki "
+        "tüm önemli rakamları (skor, gol atanlar, dakikalar, sıcaklık, nem, rüzgar, tarih) net şekilde aktar. "
+        "komut alanına sadece şu değerlerden birini yaz: "
+        "FOTO_CEK (kapıya bak, fotoğraf çek, kim gelmiş, kamerayı aç denirse), "
+        "MOD_UYKU (uyku moduna geç, uyu, iyi geceler denirse), "
+        "MOD_MUTLU (mutlu ol, gülümse, karşılama modunu aç denirse), "
+        "MOD_NORMAL (normal moda dön, uyan, hazır ol denirse), "
+        "ZIL_CAL (zili çal, kapı zilini test et denirse), "
+        "ACIL_DURUM (acil durum başlat, yardım çağır denirse), "
+        "SIFIRLA (alarmı kapat, uyarıyı sustur, sıfırla denirse), "
+        "YOK (diğer tüm soru ve sohbetler için)."
     )
 
     def _istek_gonder() -> tuple[str, str]:
@@ -368,13 +367,13 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
 
         icerik = []
         if transkript:
-            istek_metni = f"Kullanicinin sorusu: {transkript}"
+            istek_metni = f"Kullanıcının sorusu: {transkript}"
             if web_baglam:
-                istek_metni += f"\n\nGuncel Web Arama Sonuclari:\n{web_baglam}"
+                istek_metni += f"\n\nGüncel Web Arama Sonuçları:\n{web_baglam}"
             icerik.append(istek_metni)
         else:
             icerik.append(types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"))
-            icerik.append("Ses kaydindaki soruyu veya komutu isle.")
+            icerik.append("Ses kaydındaki soruyu veya komutu işle.")
 
         son_hata = None
         for model_adi in ADAY_MODELLER:
@@ -410,7 +409,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
                 AKTIF_MODEL = model_adi
                 ham = (yanit.text or "").strip()
                 veri = json.loads(ham)
-                cevap = str(veri.get("cevap", "")).strip() or "Anlasildi."
+                cevap = str(veri.get("cevap", "")).strip() or "Anlaşıldı."
                 komut = str(veri.get("komut", "YOK")).strip().upper()
                 return cevap, komut
             except Exception as e:
@@ -422,21 +421,21 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
 
         if son_hata:
             raise son_hata
-        return "Sesini tam anlayamadim, tekrar soyler misin?", "YOK"
+        return "Sesini tam anlayamadım, tekrar söyler misin?", "YOK"
 
     try:
         cevap, komut = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=28.0)
         return cevap, komut
     except asyncio.TimeoutError:
-        return "Yapay zeka yaniti gecikti, tekrar dener misin?", "YOK"
+        return "Yapay zeka yanıtı gecikti, tekrar dener misin?", "YOK"
     except Exception as e:
         hata_metni = str(e)
         print(f"[GEMINI HATA] {hata_metni}")
         if "API_KEY_INVALID" in hata_metni or "403" in hata_metni or "API key" in hata_metni:
-            return "Gemini API anahtari gecersiz gorunuyor, kontrol et.", "YOK"
+            return "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
         if "429" in hata_metni or "RESOURCE_EXHAUSTED" in hata_metni or "quota" in hata_metni.lower():
-            return "Gemini kullanim kotasi doldu, biraz sonra tekrar dene.", "YOK"
-        return "Yapay zeka baglantisinda sorun olustu, tekrar sor.", "YOK"
+            return "Gemini kullanım kotası doldu, biraz sonra tekrar dene.", "YOK"
+        return "Yapay zeka bağlantısında sorun oluştu, tekrar sor.", "YOK"
 
 
 # ==================== ESP32-S3 UC NOKTALARI ====================
@@ -469,7 +468,7 @@ async def ses_pcm_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
         media_type="application/octet-stream",
         headers={
             "x-sample-rate": str(TTS_SAMPLE_RATE),
-            "X-Reply-Text": ascii_temizle(durum_state["metin"]),
+            "X-Reply-Text": header_metin_kodla(durum_state["metin"]),
             "Content-Length": str(len(pcm)),
         },
     )
@@ -482,7 +481,7 @@ async def kapi_zili_bildir():
     durum_guncelle(
         tur="ZIL",
         ifade="MUTLU",
-        metin=f"Kapida misafir var! ({tr_saat()})",
+        metin=f"Kapıda misafir var! ({tr_saat()})",
     )
     return {"ok": True, "tur": "ZIL", "saat": durum_state["son_olay_zamani"]}
 
@@ -494,7 +493,7 @@ async def acil_durum_bildir():
     durum_guncelle(
         tur="ACIL",
         ifade="NORMAL",
-        metin=f"ACIL DURUM YARDIM CAGRISI! ({tr_saat()})",
+        metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})",
     )
     return {"ok": True, "tur": "ACIL", "saat": durum_state["son_olay_zamani"]}
 
@@ -503,7 +502,7 @@ async def acil_durum_bildir():
 async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
     ham_pcm = await request.body()
     if len(ham_pcm) < 1600:
-        return JSONResponse({"metin": "Ses cok kisa, tusa basili tutup tekrar konus."})
+        return JSONResponse({"metin": "Ses çok kısa, tuşa basılı tutup tekrar konuş."})
 
     wav_veri = pcm_to_wav(ham_pcm, 16000)
     cevap, komut = await gemini_sesli_yanitla(wav_veri)
@@ -517,7 +516,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
         hareket_ekle("AI", f"Sesli Asistan: {cevap}")
         durum_state["tur"] = "HAZIR"
         durum_state["ifade"] = "NORMAL"
-        durum_state["metin"] = "Dinlemek icin tusa basili tutun"
+        durum_state["metin"] = "Dinlemek için tuşa basılı tutun"
 
     if yanit_pcm:
         return Response(
@@ -525,7 +524,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
             media_type="application/octet-stream",
             headers={
                 "x-sample-rate": str(TTS_SAMPLE_RATE),
-                "X-Reply-Text": ascii_temizle(cevap),
+                "X-Reply-Text": header_metin_kodla(cevap),
                 "Content-Length": str(len(yanit_pcm)),
             },
         )
@@ -538,7 +537,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
 async def kamera_yukle(request: Request):
     veri = await request.body()
     if not veri:
-        return {"ok": False, "hata": "Bos goruntu"}
+        return {"ok": False, "hata": "Boş görüntü"}
     kamera_state["jpeg"] = veri
     kamera_state["saat"] = tr_tam_zaman()
     kamera_state["istek"] = False
@@ -575,7 +574,7 @@ async def panel_sifirla():
     durum_guncelle(
         tur="HAZIR",
         ifade="NORMAL",
-        metin="Dinlemek icin tusa basili tutun",
+        metin="Dinlemek için tuşa basılı tutun",
     )
     return {"ok": True}
 
@@ -585,7 +584,7 @@ async def panel_ifade_ayarla(request: Request):
     veri = await request.json()
     yeni_ifade = str(veri.get("ifade", "NORMAL")).upper()
     yeni_tur = str(veri.get("tur", "HAZIR")).upper()
-    metin = str(veri.get("metin", "")).strip() or "Dinlemek icin tusa basili tutun"
+    metin = str(veri.get("metin", "")).strip() or "Dinlemek için tuşa basılı tutun"
     seslendir = bool(veri.get("seslendir", False))
 
     pcm = b""
@@ -891,10 +890,10 @@ async def ana_sayfa():
         </div>
         <div class="active-msg" id="durumMetin">Sistem durumu yükleniyor...</div>
         <div class="btn-row">
-          <button id="btnNormal" class="sm" onclick="modAyarla('HAZIR','NORMAL','Dinlemek icin tusa basili tutun', false)">Normal Yüz</button>
+          <button id="btnNormal" class="sm" onclick="modAyarla('HAZIR','NORMAL','Dinlemek için tuşa basılı tutun', false)">Normal Yüz</button>
           <button id="btnMutlu" class="sm" onclick="modAyarla('HAZIR','MUTLU','Hoş geldiniz!', true)">Misafir Karşılama</button>
           <button id="btnUyku" class="sm" onclick="modAyarla('HAZIR','UYKU','Uyku modu aktif', false)">Uyku Modu</button>
-          <button id="btnAcil" class="sm danger" onclick="modAyarla('ACIL','NORMAL','ACIL DURUM YARDIM CAGRISI!', false)">Acil Durum Ekranı</button>
+          <button id="btnAcil" class="sm danger" onclick="modAyarla('ACIL','NORMAL','ACİL DURUM YARDIM ÇAĞRISI!', false)">Acil Durum Ekranı</button>
         </div>
       </div>
     </div>
