@@ -3,12 +3,13 @@ import io
 import json
 import os
 import unicodedata
+import urllib.request
+import uuid
 import wave
 from datetime import datetime, timedelta, timezone
 
 import av
 import edge_tts
-import httpx
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from google import genai
@@ -189,49 +190,82 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
         return b""
 
 
-# ==================== GROQ WHISPER + TAVILY CANLI WEB ARAMA ====================
+# ==================== GROQ WHISPER + TAVILY CANLI WEB ARAMA (STDLIB) ====================
 async def groq_ses_coz(wav_bytes: bytes) -> str:
     """GROQ_API_KEY mevcutsa Whisper Large v3 Turbo ile sesi ~0.4 saniyede metne cevirir."""
     if not GROQ_API_KEY:
         return ""
+
+    def _transcribe() -> str:
+        boundary = f"----SentioBoundary{uuid.uuid4().hex}"
+        crlf = b"\r\n"
+        body = bytearray()
+
+        body.extend(f"--{boundary}".encode("utf-8") + crlf)
+        body.extend(b'Content-Disposition: form-data; name="file"; filename="soru.wav"' + crlf)
+        body.extend(b"Content-Type: audio/wav" + crlf + crlf)
+        body.extend(wav_bytes + crlf)
+
+        for k, v in [
+            ("model", "whisper-large-v3-turbo"),
+            ("language", "tr"),
+            ("response_format", "json"),
+        ]:
+            body.extend(f"--{boundary}".encode("utf-8") + crlf)
+            body.extend(f'Content-Disposition: form-data; name="{k}"'.encode("utf-8") + crlf + crlf)
+            body.extend(v.encode("utf-8") + crlf)
+
+        body.extend(f"--{boundary}--".encode("utf-8") + crlf)
+
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            data=bytes(body),
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "SentioAssistant/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            if resp.status == 200:
+                veri = json.loads(resp.read().decode("utf-8"))
+                return str(veri.get("text", "")).strip()
+        return ""
+
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/audio/transcriptions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                files={"file": ("soru.wav", wav_bytes, "audio/wav")},
-                data={
-                    "model": "whisper-large-v3-turbo",
-                    "language": "tr",
-                    "response_format": "json",
-                },
-            )
-            if resp.status_code == 200:
-                return str(resp.json().get("text", "")).strip()
-            print(f"[GROQ STT UYARI] HTTP {resp.status_code}: {resp.text[:160]}")
+        return await asyncio.to_thread(_transcribe)
     except Exception as e:
         print(f"[GROQ STT HATA] {e}")
-    return ""
+        return ""
 
 
 async def tavily_web_ara(sorgu: str) -> str:
     """TAVILY_API_KEY mevcutsa mac skorlari, hava durumu ve guncel haberleri ceker."""
     if not TAVILY_API_KEY or not sorgu:
         return ""
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.post(
-                "https://api.tavily.com/search",
-                json={
-                    "api_key": TAVILY_API_KEY,
-                    "query": sorgu,
-                    "search_depth": "basic",
-                    "include_answer": True,
-                    "max_results": 4,
-                },
-            )
-            if resp.status_code == 200:
-                veri = resp.json()
+
+    def _ara() -> str:
+        payload = json.dumps({
+            "api_key": TAVILY_API_KEY,
+            "query": sorgu,
+            "search_depth": "basic",
+            "include_answer": True,
+            "max_results": 4,
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            "https://api.tavily.com/search",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "SentioAssistant/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            if resp.status == 200:
+                veri = json.loads(resp.read().decode("utf-8"))
                 parcalar = []
                 ozet = str(veri.get("answer", "")).strip()
                 if ozet:
@@ -242,17 +276,19 @@ async def tavily_web_ara(sorgu: str) -> str:
                     if icerik:
                         parcalar.append(f"- {baslik}: {icerik}")
                 return "\n".join(parcalar)
-            print(f"[TAVILY UYARI] HTTP {resp.status_code}: {resp.text[:160]}")
+        return ""
+
+    try:
+        return await asyncio.to_thread(_ara)
     except Exception as e:
         print(f"[TAVILY HATA] {e}")
-    return ""
+        return ""
 
 
 def canli_arama_gerekli_mi(metin: str) -> bool:
     if not metin:
         return False
     m = metin.lower()
-    # Kisa cihaz komutlari icin web aramasi yapma
     komut_kelimeleri = [
         "uyku moduna", "uyu ", "uyumaya", "normal moda", "uyan",
         "mutlu ol", "gülümse", "gulumse", "karşılama", "karsilama",
@@ -303,11 +339,9 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
     if not GEMINI_API_KEY:
         return "Render ayarlarinda GEMINI_API_KEY tanimli degil.", "YOK"
 
-    # 1. Groq Whisper ile hizli Turkce transkripsiyon
     transkript = await groq_ses_coz(wav_bytes)
     web_baglam = ""
 
-    # 2. Tavily API aktifse canli mac skoru / hava durumu / haber bilgisini cek
     if transkript and TAVILY_API_KEY and canli_arama_gerekli_mi(transkript):
         web_baglam = await tavily_web_ara(f"{transkript} {tr_tarih_uzun()}")
 
@@ -347,7 +381,6 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
         son_hata = None
         for model_adi in ADAY_MODELLER:
             try:
-                # Tavily baglami yoksa ve soru soruluyorsa Google Search Grounding ile yedekli calis
                 if not web_baglam and (not transkript or canli_arama_gerekli_mi(transkript)):
                     try:
                         arama_yanit = client.models.generate_content(
