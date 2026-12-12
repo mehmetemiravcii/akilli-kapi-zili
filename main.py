@@ -49,7 +49,7 @@ for m in [
 AKTIF_MODEL = ADAY_MODELLER[0]
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
-VARSAYILAN_MAX_PCM = 2621440  # ~80 saniye 16kHz kesintisiz ses
+VARSAYILAN_MAX_PCM = 960000  # ~30 saniye 16kHz kesintisiz ses
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -92,6 +92,9 @@ durum_state = {
     "son_olay_zamani": "",
     "son_soru": "",
     "son_cevap": "",
+    "son_yanit_id": 0,
+    "son_yanit_pcm": b"",
+    "son_yanit_metin": "",
     "hareketler": [],
 }
 
@@ -461,7 +464,6 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
 
     def _istek_gonder() -> tuple[str, str, str]:
         global AKTIF_MODEL
-        # Her model denemesi icin en fazla 20 sn bekle; takilirsa sonraki hizli modele gec
         client = genai.Client(
             api_key=GEMINI_API_KEY,
             http_options=types.HttpOptions(timeout=20000),
@@ -559,6 +561,7 @@ async def durum_getir():
         "ifade": durum_state["ifade"],
         "metin": durum_state["metin"],
         "ses_var": durum_state["ses_var"],
+        "son_yanit_id": durum_state["son_yanit_id"],
     }
 
 
@@ -580,6 +583,30 @@ async def ses_pcm_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
         headers={
             "x-sample-rate": str(TTS_SAMPLE_RATE),
             "X-Reply-Text": header_metin_kodla(durum_state["metin"]),
+            "Content-Length": str(len(pcm)),
+        },
+    )
+
+
+@app.get("/son-yanit-ses")
+async def son_yanit_ses_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
+    pcm = durum_state["son_yanit_pcm"]
+    metin = durum_state["son_yanit_metin"]
+    yid = durum_state["son_yanit_id"]
+
+    if not pcm:
+        return Response(status_code=204)
+
+    if x_max_pcm > 0 and len(pcm) > x_max_pcm:
+        pcm = pcm[: (x_max_pcm & ~1)]
+
+    return Response(
+        content=pcm,
+        media_type="application/octet-stream",
+        headers={
+            "x-sample-rate": str(TTS_SAMPLE_RATE),
+            "X-Reply-Id": str(yid),
+            "X-Reply-Text": header_metin_kodla(metin),
             "Content-Length": str(len(pcm)),
         },
     )
@@ -635,11 +662,15 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
         durum_state["metin"] = "Dinlemek için tuşa basılı tutun"
 
     if yanit_pcm:
+        durum_state["son_yanit_id"] += 1
+        durum_state["son_yanit_pcm"] = yanit_pcm
+        durum_state["son_yanit_metin"] = cevap
         return Response(
             content=yanit_pcm,
             media_type="application/octet-stream",
             headers={
                 "x-sample-rate": str(TTS_SAMPLE_RATE),
+                "X-Reply-Id": str(durum_state["son_yanit_id"]),
                 "X-Reply-Text": header_metin_kodla(cevap),
                 "Content-Length": str(len(yanit_pcm)),
             },
