@@ -2,13 +2,11 @@ import asyncio
 import io
 import json
 import os
-import shutil
-import subprocess
-import tempfile
 import unicodedata
 import wave
 from datetime import datetime, timedelta, timezone
 
+import av
 import edge_tts
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -22,7 +20,6 @@ app = FastAPI(title="Sentio Akilli Kapi Zili")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 
-# Emekliye ayrilan modelleri otomatik filtrele, guncel 3.x modellerini sirayla dene
 EMEKLI_MODELLER = {
     "gemini-2.5-flash",
     "gemini-2.5-pro",
@@ -45,6 +42,7 @@ for m in [
 
 AKTIF_MODEL = ADAY_MODELLER[0]
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
+TTS_SAMPLE_RATE = 24000
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -67,8 +65,8 @@ def ascii_temizle(metin: str) -> str:
 # ==================== SISTEM DURUMU VE HAREKET GECMISI ====================
 durum_state = {
     "id": 1,
-    "tur": "HAZIR",       # HAZIR | ZIL | ACIL | NORMAL
-    "ifade": "NORMAL",    # NORMAL | MUTLU | UYKU
+    "tur": "HAZIR",
+    "ifade": "NORMAL",
     "metin": "Dinlemek icin tusa basili tutun",
     "ses_var": False,
     "bekleyen_pcm": b"",
@@ -116,7 +114,7 @@ def durum_guncelle(
         durum_state["ses_var"] = False
 
 
-# ==================== SES DONUSUMU (EDGE-TTS + PYAV) ====================
+# ==================== SIFIR DISK I/O BELLEK ICI SES MOTORU ====================
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -127,87 +125,59 @@ def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-def mp3_to_pcm_pyav(mp3_yol: str) -> bytes:
-    import av
-
-    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes:
+    """MP3 baytlarini diske yazmadan RAM icinde 24kHz s16 mono PCM'e cevirir (sifir dolgu bayti)."""
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=hedef_hz)
     out_buf = bytearray()
-    with av.open(mp3_yol) as container:
+
+    with av.open(io.BytesIO(mp3_bytes), format="mp3") as container:
         for frame in container.decode(audio=0):
             resampled = resampler.resample(frame)
             if not isinstance(resampled, list):
                 resampled = [resampled] if resampled is not None else []
             for r_frame in resampled:
-                out_buf.extend(bytes(r_frame.planes[0]))
+                # to_ndarray() yalnizca gercek ses orneklerini alir, hizalama dolgusunu dislar
+                out_buf.extend(r_frame.to_ndarray().tobytes())
 
         flushed = resampler.resample(None)
         if flushed:
             if not isinstance(flushed, list):
                 flushed = [flushed]
             for r_frame in flushed:
-                out_buf.extend(bytes(r_frame.planes[0]))
+                out_buf.extend(r_frame.to_ndarray().tobytes())
+
     return bytes(out_buf)
 
 
 async def metni_pcm_yap(metin: str, max_pcm: int = 524288) -> bytes:
-    """Metni once Edge-TTS (noron ses) ile, hata olursa gTTS ile 16kHz mono PCM yapar."""
-    mp3_yol = ""
-    pcm_yol = ""
+    """Edge-TTS ses akisini RAM tamponuna alir ve aninda temiz 24kHz PCM uretir."""
     try:
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as mp3_f:
-            mp3_yol = mp3_f.name
-        pcm_yol = mp3_yol + ".pcm"
-
-        mp3_olustu = False
+        mp3_buf = bytearray()
         try:
-            communicate = edge_tts.Communicate(metin, TTS_SES_ADI)
-            await asyncio.wait_for(communicate.save(mp3_yol), timeout=12.0)
-            mp3_olustu = os.path.exists(mp3_yol) and os.path.getsize(mp3_yol) > 100
+            communicate = edge_tts.Communicate(metin, TTS_SES_ADI, rate="+6%")
+            async for parca in communicate.stream():
+                if parca["type"] == "audio":
+                    mp3_buf.extend(parca["data"])
         except Exception as edge_err:
             print(f"[EDGE-TTS YEDEK] {edge_err}")
+            mp3_buf.clear()
 
-        if not mp3_olustu:
-            def _gtts_kaydet():
+        if len(mp3_buf) < 100:
+            def _gtts_ram() -> bytes:
                 from gtts import gTTS
-                tts = gTTS(text=metin, lang="tr")
-                tts.save(mp3_yol)
+                b = io.BytesIO()
+                gTTS(text=metin, lang="tr").write_to_fp(b)
+                return b.getvalue()
 
-            await asyncio.to_thread(_gtts_kaydet)
+            mp3_buf = bytearray(await asyncio.to_thread(_gtts_ram))
 
-        pcm_veri = b""
-        if shutil.which("ffmpeg"):
-            cmd = [
-                "ffmpeg", "-y", "-i", mp3_yol,
-                "-f", "s16le", "-acodec", "pcm_s16le",
-                "-ar", "16000", "-ac", "1", pcm_yol,
-            ]
-            await asyncio.to_thread(
-                subprocess.run,
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15,
-            )
-            if os.path.exists(pcm_yol):
-                with open(pcm_yol, "rb") as f:
-                    pcm_veri = f.read()
-
-        if not pcm_veri:
-            pcm_veri = await asyncio.to_thread(mp3_to_pcm_pyav, mp3_yol)
-
+        pcm_veri = await asyncio.to_thread(mp3_bytes_to_pcm, bytes(mp3_buf), TTS_SAMPLE_RATE)
         if max_pcm > 0 and len(pcm_veri) > max_pcm:
             pcm_veri = pcm_veri[: (max_pcm & ~1)]
         return pcm_veri
     except Exception as e:
         print(f"[TTS HATA] {e}")
         return b""
-    finally:
-        for yol in (mp3_yol, pcm_yol):
-            if yol and os.path.exists(yol):
-                try:
-                    os.remove(yol)
-                except OSError:
-                    pass
 
 
 # ==================== GEMINI YAPILANDIRILMIS KOMUT + SES MOTORU ====================
@@ -292,7 +262,6 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
                 son_hata = e
                 hata_str = str(e)
                 if "404" in hata_str or "NOT_FOUND" in hata_str or "not found" in hata_str.lower():
-                    print(f"[MODEL ATLANDI] {model_adi} bulunamadi, sonraki deneniyor...")
                     continue
                 raise
 
@@ -301,7 +270,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str]:
         return "Sesini tam anlayamadim, tekrar soyler misin?", "YOK"
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=25.0)
+        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=22.0)
     except asyncio.TimeoutError:
         return "Yapay zeka yaniti gecikti, tekrar dener misin?", "YOK"
     except Exception as e:
@@ -343,7 +312,7 @@ async def ses_pcm_getir(x_max_pcm: int = Header(default=524288)):
         content=pcm,
         media_type="application/octet-stream",
         headers={
-            "x-sample-rate": "16000",
+            "x-sample-rate": str(TTS_SAMPLE_RATE),
             "X-Reply-Text": ascii_temizle(durum_state["metin"]),
             "Content-Length": str(len(pcm)),
         },
@@ -383,6 +352,9 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=524288)):
     wav_veri = pcm_to_wav(ham_pcm, 16000)
     cevap, komut = await gemini_sesli_yanitla(wav_veri)
 
+    # Sesi bellek icinde hazirla ve S3 ile web panelini ayni anda guncelle
+    yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm)
+
     if komut and komut != "YOK":
         komutu_uygula(komut)
         hareket_ekle("AI", f"[{komut}] {cevap}")
@@ -392,13 +364,12 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=524288)):
         durum_state["ifade"] = "NORMAL"
         durum_state["metin"] = "Dinlemek icin tusa basili tutun"
 
-    yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm)
     if yanit_pcm:
         return Response(
             content=yanit_pcm,
             media_type="application/octet-stream",
             headers={
-                "x-sample-rate": "16000",
+                "x-sample-rate": str(TTS_SAMPLE_RATE),
                 "X-Reply-Text": ascii_temizle(cevap),
                 "Content-Length": str(len(yanit_pcm)),
             },
@@ -472,8 +443,8 @@ async def panel_mesaj_gonder(request: Request):
     metin = str(veri.get("metin", "")).strip()
     if not metin:
         return {"ok": False}
-    hareket_ekle("DUYURU", f"Sesli duyuru gönderildi: \"{metin}\"")
     pcm = await metni_pcm_yap(metin)
+    hareket_ekle("DUYURU", f"Sesli duyuru gönderildi: \"{metin}\"")
     durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=metin, ses_pcm=pcm)
     return {"ok": True, "ses_bayt": len(pcm)}
 
