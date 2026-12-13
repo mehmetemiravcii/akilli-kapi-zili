@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -24,6 +25,10 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
 ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
+
+# Gemini 3 modellerinde "dusunme" suresi gecikmenin ana kaynagidir.
+# LOW = hizli yanit (onerilir). Kapatmak / varsayilana donmek icin Render'da GEMINI_THINKING_LEVEL=OFF yaz.
+THINKING_SEVIYE = os.environ.get("GEMINI_THINKING_LEVEL", "LOW").strip().upper()
 
 EMEKLI_MODELLER = {
     "gemini-2.5-flash",
@@ -50,6 +55,7 @@ AKTIF_MODEL = ADAY_MODELLER[0]
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
 VARSAYILAN_MAX_PCM = 960000  # ~30 saniye 16kHz kesintisiz ses
+KARAKTER_PER_SANIYE = 14     # Turkce TTS icin yaklasik konusma hizi (cumle sinirinda kisaltma icin)
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -184,6 +190,11 @@ def sessizlik_kirp_pcm(pcm_bytes: bytes, esik: int = 180) -> bytes:
     return pcm_bytes[bas:son]
 
 
+def _frame_to_bytes(frame) -> bytes:
+    # PyAV AudioFrame -> ham s16 bayt (numpy ndarray'in dogru metodu tobytes'tir)
+    return frame.to_ndarray().astype("<i2", copy=False).tobytes()
+
+
 def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes:
     resampler = av.AudioResampler(format="s16", layout="mono", rate=hedef_hz)
     out_buf = bytearray()
@@ -194,29 +205,56 @@ def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes
             if not isinstance(resampled, list):
                 resampled = [resampled] if resampled is not None else []
             for r_frame in resampled:
-                out_buf.extend(r_frame.to_ndarray().to_bytes())
+                out_buf.extend(_frame_to_bytes(r_frame))
 
         flushed = resampler.resample(None)
         if flushed:
             if not isinstance(flushed, list):
                 flushed = [flushed]
             for r_frame in flushed:
-                out_buf.extend(r_frame.to_ndarray().to_bytes())
+                out_buf.extend(_frame_to_bytes(r_frame))
 
     return sessizlik_kirp_pcm(bytes(out_buf))
+
+
+def cevabi_sigdir(metin: str, max_pcm: int) -> str:
+    """Yanit, ESP32'nin ses tamponuna sigmayacak kadar uzunsa CUMLE SINIRINDA kisaltir.
+    Boylece ses ortadan (kelimenin ortasinda) kesilmez."""
+    metin = (metin or "").strip()
+    sinir_pcm = max_pcm if (max_pcm and max_pcm > 0) else VARSAYILAN_MAX_PCM
+    saniye = sinir_pcm / float(TTS_SAMPLE_RATE * 2)
+    max_karakter = max(120, int(saniye * KARAKTER_PER_SANIYE))
+    if len(metin) <= max_karakter:
+        return metin
+
+    kesik = metin[:max_karakter]
+    sonlar = list(re.finditer(r"[.!?…](?:\s|$)", kesik))
+    if sonlar and sonlar[-1].end() >= max_karakter * 0.45:
+        return kesik[: sonlar[-1].end()].strip()
+
+    son_bosluk = kesik.rfind(" ")
+    if son_bosluk > max_karakter * 0.6:
+        kesik = kesik[:son_bosluk]
+    return kesik.rstrip(" ,;:-") + "."
+
+
+async def _edge_mp3_al(metin: str) -> bytearray:
+    mp3_buf = bytearray()
+    communicate = edge_tts.Communicate(metin, TTS_SES_ADI, rate="+4%")
+    async for parca in communicate.stream():
+        if parca["type"] == "audio":
+            mp3_buf.extend(parca["data"])
+    return mp3_buf
 
 
 async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "") -> bytes:
     try:
         mp3_buf = bytearray()
         try:
-            communicate = edge_tts.Communicate(metin, TTS_SES_ADI, rate="+4%")
-            async for parca in communicate.stream():
-                if parca["type"] == "audio":
-                    mp3_buf.extend(parca["data"])
+            mp3_buf = await asyncio.wait_for(_edge_mp3_al(metin), timeout=20.0)
         except Exception as edge_err:
-            print(f"[{istek_id}][EDGE-TTS YEDEK] {edge_err}")
-            mp3_buf.clear()
+            print(f"[{istek_id}][EDGE-TTS YEDEK] {edge_err!r}")
+            mp3_buf = bytearray()
 
         if len(mp3_buf) < 100:
             def _gtts_ram() -> bytes:
@@ -225,14 +263,14 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "") -> byt
                 gTTS(text=metin, lang="tr").write_to_fp(b)
                 return b.getvalue()
 
-            mp3_buf = bytearray(await asyncio.to_thread(_gtts_ram))
+            mp3_buf = bytearray(await asyncio.wait_for(asyncio.to_thread(_gtts_ram), timeout=20.0))
 
         pcm_veri = await asyncio.to_thread(mp3_bytes_to_pcm, bytes(mp3_buf), TTS_SAMPLE_RATE)
         if max_pcm > 0 and len(pcm_veri) > max_pcm:
             pcm_veri = pcm_veri[: (max_pcm & ~1)]
         return pcm_veri
     except Exception as e:
-        print(f"[{istek_id}][TTS HATA] {e}")
+        print(f"[{istek_id}][TTS HATA] {e!r}")
         return b""
 
 
@@ -437,14 +475,43 @@ def temiz_ses_metni(metin: str) -> str:
     return t
 
 
+# ---- Gemini istemcisi: her istekte yeniden olusturmak yerine tek sefer olusturulup tekrar kullanilir ----
+_gemini_istemci = None
+
+
+def gemini_istemcisi():
+    global _gemini_istemci
+    if _gemini_istemci is None:
+        _gemini_istemci = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=18000),
+        )
+    return _gemini_istemci
+
+
+def _dusunme_ayari():
+    if THINKING_SEVIYE in ("", "OFF", "NONE", "KAPALI"):
+        return None
+    try:
+        return types.ThinkingConfig(thinking_level=THINKING_SEVIYE)
+    except Exception as e:
+        # Kurulu google-genai surumu bu alani desteklemiyorsa sessizce devre disi birak
+        print(f"[BILGI] thinking_level desteklenmiyor, varsayilan kullanilacak: {e}")
+        return None
+
+
+DUSUNME = {"cfg": _dusunme_ayari()}
+
+
 async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[str, str, str]:
     global AKTIF_MODEL
 
     if not GEMINI_API_KEY:
         return "", "Render ayarlarında GEMINI_API_KEY tanımlı değil.", "YOK"
 
+    t_stt = time.perf_counter()
     transkript = await groq_ses_coz(wav_bytes, istek_id=istek_id)
-    print(f"[{istek_id}][STT] transkript='{transkript}'")
+    print(f"[{istek_id}][STT] transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
 
     if transkript:
         komut_sonuc = hizli_komut_bul(transkript)
@@ -455,13 +522,16 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
     guncel_soru = canli_arama_gerekli_mi(transkript)
     web_baglam = ""
     if transkript and TAVILY_API_KEY and guncel_soru:
+        t_web = time.perf_counter()
         web_baglam = await tavily_web_ara(arama_sorgusu_hazirla(transkript), istek_id=istek_id)
+        print(f"[{istek_id}][TAVILY] sure={time.perf_counter() - t_web:.1f}s")
 
     sohbet_talimati = (
         f"Sen Sentio adında akıllı kapı zili ve ev asistanı robotsun. Şu anki tarih ve saat: {tr_tarih_uzun()}. "
         "Sorulan soruya doğrudan, doğru, net ve eksiksiz Türkçe yanıt ver. "
         "Tüm kelimelerde ç, ğ, ı, İ, ö, ş, ü harflerini doğru kullan; kesinlikle İngilizce karakterlere çevirme. "
         "Gereksiz uzatma yapma ama konuyu yarım da bırakma. "
+        "Yanıtın sesli okunduğunda en fazla yaklaşık 25 saniye sürsün (en fazla yaklaşık 60 kelime). "
         "Sesli okunacağı için markdown, yıldız, madde işareti, parantez içi kaynak veya emoji kullanma."
     )
 
@@ -474,81 +544,95 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
     def _istek_gonder() -> tuple[str, str, str]:
         global AKTIF_MODEL
-        client = genai.Client(
-            api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=18000),
-        )
-
+        client = gemini_istemcisi()
+        thinking = DUSUNME["cfg"]
         son_hata = None
+
         for model_adi in ADAY_MODELLER:
-            try:
-                if transkript:
-                    istek_metni = transkript
-                    araclar = None
+            for _deneme in range(2):
+                try:
+                    if transkript:
+                        istek_metni = transkript
+                        araclar = None
 
-                    if web_baglam:
-                        istek_metni = (
-                            f"Soru: {transkript}\n\n"
-                            f"Güncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}\n\n"
-                            "Yukarıdaki güncel verilere dayanarak soruyu doğrudan ve doğru şekilde yanıtla."
+                        if web_baglam:
+                            istek_metni = (
+                                f"Soru: {transkript}\n\n"
+                                f"Güncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}\n\n"
+                                "Yukarıdaki güncel verilere dayanarak soruyu doğrudan ve doğru şekilde yanıtla."
+                            )
+                        elif guncel_soru:
+                            araclar = [types.Tool(google_search=types.GoogleSearch())]
+
+                        cfg = types.GenerateContentConfig(
+                            system_instruction=sohbet_talimati,
+                            tools=araclar,
+                            thinking_config=thinking,
                         )
-                    elif guncel_soru:
-                        araclar = [types.Tool(google_search=types.GoogleSearch())]
+                        yanit = client.models.generate_content(
+                            model=model_adi,
+                            contents=istek_metni,
+                            config=cfg,
+                        )
+                        AKTIF_MODEL = model_adi
+                        cevap = temiz_ses_metni(yanit.text or "")
+                        if cevap:
+                            return transkript, cevap, "YOK"
+                    else:
+                        icerik = [
+                            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                            "Ses kaydındaki Türkçe soruyu veya komutu doğru anlayıp yanıtla.",
+                        ]
+                        yanit = client.models.generate_content(
+                            model=model_adi,
+                            contents=icerik,
+                            config=types.GenerateContentConfig(
+                                system_instruction=ses_yedek_talimati,
+                                response_mime_type="application/json",
+                                response_schema=SentioKomutYaniti,
+                                thinking_config=thinking,
+                            ),
+                        )
+                        AKTIF_MODEL = model_adi
+                        veri = json.loads((yanit.text or "").strip())
+                        soru = temiz_ses_metni(str(veri.get("soru", ""))) or "Sesli soru"
+                        cevap = temiz_ses_metni(str(veri.get("cevap", ""))) or "Anlaşıldı."
+                        komut = str(veri.get("komut", "YOK")).strip().upper()
+                        return soru, cevap, komut
+                    break  # Bos yanit geldi: siradaki modele gec
+                except Exception as e:
+                    hata_str = str(e)
+                    hata_kucuk = hata_str.lower()
 
-                    cfg = types.GenerateContentConfig(
-                        system_instruction=sohbet_talimati,
-                        tools=araclar,
-                    )
-                    yanit = client.models.generate_content(
-                        model=model_adi,
-                        contents=istek_metni,
-                        config=cfg,
-                    )
-                    AKTIF_MODEL = model_adi
-                    cevap = temiz_ses_metni(yanit.text or "")
-                    if cevap:
-                        return transkript, cevap, "YOK"
-                else:
-                    icerik = [
-                        types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                        "Ses kaydındaki Türkçe soruyu veya komutu doğru anlayıp yanıtla.",
-                    ]
-                    yanit = client.models.generate_content(
-                        model=model_adi,
-                        contents=icerik,
-                        config=types.GenerateContentConfig(
-                            system_instruction=ses_yedek_talimati,
-                            response_mime_type="application/json",
-                            response_schema=SentioKomutYaniti,
-                        ),
-                    )
-                    AKTIF_MODEL = model_adi
-                    veri = json.loads((yanit.text or "").strip())
-                    soru = temiz_ses_metni(str(veri.get("soru", ""))) or "Sesli soru"
-                    cevap = temiz_ses_metni(str(veri.get("cevap", ""))) or "Anlaşıldı."
-                    komut = str(veri.get("komut", "YOK")).strip().upper()
-                    return soru, cevap, komut
-            except Exception as e:
-                son_hata = e
-                hata_str = str(e)
-                print(f"[{istek_id}][MODEL DENEME {model_adi}] {hata_str}")
-                if any(
-                    k in hata_str.lower()
-                    for k in [
-                        "404", "not_found", "not found",
-                        "429", "resource_exhausted", "quota",
-                        "timeout", "timed out", "deadline", "503", "unavailable",
-                    ]
-                ):
-                    continue
-                raise
+                    # Model dusunme ayarini desteklemiyorsa: ayari kapatip ayni modeli tekrar dene
+                    if thinking is not None and "thinking" in hata_kucuk:
+                        print(f"[{istek_id}][THINKING KAPATILDI] {hata_str[:160]}")
+                        thinking = None
+                        DUSUNME["cfg"] = None
+                        continue
+
+                    son_hata = e
+                    print(f"[{istek_id}][MODEL DENEME {model_adi}] {hata_str}")
+                    if any(
+                        k in hata_kucuk
+                        for k in [
+                            "404", "not_found", "not found",
+                            "429", "resource_exhausted", "quota",
+                            "timeout", "timed out", "deadline", "503", "unavailable",
+                        ]
+                    ):
+                        break  # Siradaki modele gec
+                    raise
 
         if son_hata:
             raise son_hata
         return transkript, "Sesini tam anlayamadım, tekrar söyler misin?", "YOK"
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=40.0)
+        t_gem = time.perf_counter()
+        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=40.0)
+        print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} sure={time.perf_counter() - t_gem:.1f}s")
+        return sonuc
     except asyncio.TimeoutError:
         return transkript, "Sunucu şu an çok yoğun görünüyor, biraz sonra tekrar sorar mısın?", "YOK"
     except Exception as e:
@@ -562,6 +646,11 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
 
 # ==================== ESP32-S3 UC NOKTALARI ====================
+@app.api_route("/saglik", methods=["GET", "HEAD"])
+async def saglik():
+    return {"ok": True, "saat": tr_saat()}
+
+
 @app.get("/durum")
 async def durum_getir():
     return {
@@ -630,6 +719,7 @@ async def acil_durum_bildir():
 
 @app.post("/sesli-sor")
 async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
+    t_bas = time.perf_counter()
     istek_id = uuid.uuid4().hex[:8]
     ham_pcm = await request.body()
     print(f"[{istek_id}][/sesli-sor] gelen_pcm_bayt={len(ham_pcm)}")
@@ -643,27 +733,43 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     yeni_soru_icin_temizle(istek_id)
     wav_veri = pcm_to_wav(ham_pcm, 16000)
     soru, cevap, komut = await gemini_sesli_yanitla(wav_veri, istek_id=istek_id)
+
+    # Ses tamponuna sigmayacak kadar uzun yanitlari cumle sinirinda kisalt (ses ortadan kesilmesin)
+    cevap = cevabi_sigdir(cevap, x_max_pcm)
+
+    t_tts = time.perf_counter()
     yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm, istek_id=istek_id)
+    print(f"[{istek_id}][TTS] sure={time.perf_counter() - t_tts:.1f}s pcm_bayt={len(yanit_pcm)}")
 
-    if soru:
-        durum_state["son_soru"] = soru
-        durum_state["son_cevap"] = cevap
-        hareket_ekle("SORU", f"[{istek_id}] {soru}")
+    # Bu istek islenirken daha yeni bir soru geldiyse bu yanit ESKI'dir: ortak durumu ezmesin
+    guncel = durum_state["aktif_istek_id"] == istek_id
 
-    if komut and komut != "YOK":
-        komutu_uygula(komut)
-        hareket_ekle("AI", f"[{istek_id}][{komut}] {cevap}")
+    if guncel:
+        if soru:
+            durum_state["son_soru"] = soru
+            durum_state["son_cevap"] = cevap
+            hareket_ekle("SORU", f"[{istek_id}] {soru}")
+
+        if komut and komut != "YOK":
+            komutu_uygula(komut)
+            hareket_ekle("AI", f"[{istek_id}][{komut}] {cevap}")
+        else:
+            hareket_ekle("AI", f"[{istek_id}] {cevap}")
+            durum_state["tur"] = "HAZIR"
+            durum_state["ifade"] = "NORMAL"
+            durum_state["metin"] = "Dinlemek için tuşa basılı tutun"
     else:
-        hareket_ekle("AI", f"[{istek_id}] {cevap}")
-        durum_state["tur"] = "HAZIR"
-        durum_state["ifade"] = "NORMAL"
-        durum_state["metin"] = "Dinlemek için tuşa basılı tutun"
+        print(f"[{istek_id}][/sesli-sor] daha yeni bir istek var, ortak durum guncellenmedi")
 
     if yanit_pcm:
-        durum_state["son_yanit_id"] += 1
-        durum_state["son_yanit_pcm"] = yanit_pcm
-        durum_state["son_yanit_metin"] = cevap
-        print(f"[{istek_id}][/sesli-sor] yanit_id={durum_state['son_yanit_id']} pcm_bayt={len(yanit_pcm)} cevap='{cevap[:60]}'")
+        if guncel:
+            durum_state["son_yanit_id"] += 1
+            durum_state["son_yanit_pcm"] = yanit_pcm
+            durum_state["son_yanit_metin"] = cevap
+        print(
+            f"[{istek_id}][/sesli-sor] yanit_id={durum_state['son_yanit_id']} pcm_bayt={len(yanit_pcm)} "
+            f"toplam={time.perf_counter() - t_bas:.1f}s cevap='{cevap[:60]}'"
+        )
         return Response(
             content=yanit_pcm,
             media_type="application/octet-stream",
@@ -1094,6 +1200,7 @@ async def ana_sayfa():
 
 <script>
 let sonFotoSaat = "";
+let yenileniyor = false;
 
 function escHtml(str) {
   return String(str || "")
@@ -1104,6 +1211,10 @@ function escHtml(str) {
 }
 
 async function yenile() {
+  // Onceki istek bitmeden yenisini baslatma (yavas sunucuda istekler ust uste binip gecikmeyi artirir)
+  // Sekme gizliyken de sunucuyu yorma
+  if (yenileniyor || document.hidden) return;
+  yenileniyor = true;
   try {
     const r = await fetch('/panel-durum');
     const d = await r.json();
@@ -1165,7 +1276,10 @@ async function yenile() {
       document.getElementById('fotoSaat').textContent = 'Son Çekim: ' + d.foto_saat;
       document.getElementById('kamImg').src = '/son-fotograf?t=' + Date.now();
     }
-  } catch (e) {}
+  } catch (e) {
+  } finally {
+    yenileniyor = false;
+  }
 }
 
 async function fotoIste() {
@@ -1216,8 +1330,21 @@ async function hareketTemizle() {
 }
 
 setInterval(yenile, 1500);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) yenile(); });
 yenile();
 </script>
 </body>
 </html>"""
-```[cite: 7, 8]
+
+
+if __name__ == "__main__":
+    # Render'da genelde "uvicorn main:app --host 0.0.0.0 --port $PORT" komutu kullanilir.
+    # Dogrudan "python main.py" ile calistirilirsa keep-alive suresi uzatilir.
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "10000")),
+        timeout_keep_alive=30,
+    )
