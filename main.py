@@ -63,7 +63,7 @@ if not ADAY_MODELLER:
 AKTIF_MODEL = ADAY_MODELLER[0]
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
-VARSAYILAN_MAX_PCM = 960000  # ~30 saniye 16kHz kesintisiz ses
+VARSAYILAN_MAX_PCM = 576000  # ~18 saniye 16kHz kesintisiz ses
 KARAKTER_PER_SANIYE = 14     # Turkce TTS icin yaklasik konusma hizi
 
 TR_TZ = timezone(timedelta(hours=3))
@@ -575,8 +575,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         f"Sen Sentio adında akıllı kapı zili ve ev asistanı robotsun. Şu anki tarih ve saat: {tr_tarih_uzun()}. "
         "Sorulan soruya doğrudan, doğru, net ve eksiksiz Türkçe yanıt ver. "
         "Tüm kelimelerde ç, ğ, ı, İ, ö, ş, ü harflerini doğru kullan; kesinlikle İngilizce karakterlere çevirme. "
-        "Gereksiz uzatma yapma ama konuyu yarım da bırakma. "
-        "Yanıtın sesli okunduğunda en fazla yaklaşık 25 saniye sürsün (en fazla yaklaşık 60 kelime). "
+        "Yanıtın sesli okunduğunda en fazla 15 saniye sürsün (en fazla 40 kelime). "
         "Sesli okunacağı için markdown, yıldız, madde işareti, parantez içi kaynak veya emoji kullanma."
     )
 
@@ -780,7 +779,20 @@ async def ses_pcm_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
 
 @app.get("/son-yanit-ses")
 async def son_yanit_ses_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
-    return Response(status_code=204)
+    pcm = durum_state["son_yanit_pcm"]
+    if not pcm:
+        return Response(status_code=204)
+    if x_max_pcm > 0 and len(pcm) > x_max_pcm:
+        pcm = pcm[: (x_max_pcm & ~1)]
+    return Response(
+        content=pcm,
+        media_type="application/octet-stream",
+        headers={
+            "x-sample-rate": str(TTS_SAMPLE_RATE),
+            "X-Reply-Text": header_metin_kodla(durum_state["son_yanit_metin"]),
+            "Content-Length": str(len(pcm)),
+        },
+    )
 
 
 @app.post("/zil")
