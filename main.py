@@ -61,10 +61,30 @@ if not ADAY_MODELLER:
     ]
 
 AKTIF_MODEL = ADAY_MODELLER[0]
+
+# Calismayan (404) veya kotasi dolan modeller her istekte tekrar denenip zaman kaybettirmesin:
+# model_adi -> bu zamana (time.time()) kadar atla
+MODEL_COOLDOWN: dict[str, float] = {}
+
+
+def modelleri_sirala() -> list[str]:
+    """Calisan modeli one alir, yakin zamanda hata veren modelleri gecici olarak atlar."""
+    simdi = time.time()
+    uygun = [m for m in ADAY_MODELLER if MODEL_COOLDOWN.get(m, 0.0) <= simdi]
+    if not uygun:
+        uygun = list(ADAY_MODELLER)  # hepsi beklemedeyse yine de hepsini dene
+    if AKTIF_MODEL in uygun:
+        uygun.remove(AKTIF_MODEL)
+        uygun.insert(0, AKTIF_MODEL)
+    return uygun
+
+
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
 VARSAYILAN_MAX_PCM = 576000  # ~18 saniye 16kHz kesintisiz ses
-KARAKTER_PER_SANIYE = 14     # Turkce TTS icin yaklasik konusma hizi
+# Sadece ON siniri icin (cok uzun metni TTS'e gondermeden kes). Asil sigdirma, sesin gercek
+# uzunlugu olculup gerekirse metin kisaltilarak yapilir (bkz. sesli_sor).
+KARAKTER_PER_SANIYE = 20
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -226,23 +246,29 @@ def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes
     return sessizlik_kirp_pcm(bytes(out_buf))
 
 
-def cevabi_sigdir(metin: str, max_pcm: int) -> str:
+def kisalt_cumle(metin: str, max_karakter: int) -> str:
+    """Metni CUMLE (olmazsa kelime) sinirinda kisaltir; kelimenin ortasinda kesmez."""
     metin = (metin or "").strip()
-    sinir_pcm = max_pcm if (max_pcm and max_pcm > 0) else VARSAYILAN_MAX_PCM
-    saniye = sinir_pcm / float(TTS_SAMPLE_RATE * 2)
-    max_karakter = max(120, int(saniye * KARAKTER_PER_SANIYE))
+    max_karakter = max(30, int(max_karakter))
     if len(metin) <= max_karakter:
         return metin
 
     kesik = metin[:max_karakter]
     sonlar = list(re.finditer(r"[.!?…](?:\s|$)", kesik))
-    if sonlar and sonlar[-1].end() >= max_karakter * 0.45:
+    if sonlar and sonlar[-1].end() >= max_karakter * 0.35:
         return kesik[: sonlar[-1].end()].strip()
 
     son_bosluk = kesik.rfind(" ")
-    if son_bosluk > max_karakter * 0.6:
+    if son_bosluk > max_karakter * 0.5:
         kesik = kesik[:son_bosluk]
     return kesik.rstrip(" ,;:-") + "."
+
+
+def cevabi_sigdir(metin: str, max_pcm: int) -> str:
+    """Cok uzun yanitlari TTS'e gondermeden once kaba sekilde sinirlar."""
+    sinir_pcm = max_pcm if (max_pcm and max_pcm > 0) else VARSAYILAN_MAX_PCM
+    saniye = sinir_pcm / float(TTS_SAMPLE_RATE * 2)
+    return kisalt_cumle(metin, int(saniye * KARAKTER_PER_SANIYE))
 
 
 async def _edge_mp3_al(metin: str) -> bytearray:
@@ -257,11 +283,15 @@ async def _edge_mp3_al(metin: str) -> bytearray:
 async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "") -> bytes:
     try:
         mp3_buf = bytearray()
-        try:
-            mp3_buf = await asyncio.wait_for(_edge_mp3_al(metin), timeout=20.0)
-        except Exception as edge_err:
-            print(f"[{istek_id}][EDGE-TTS YEDEK] {edge_err!r}")
-            mp3_buf = bytearray()
+        # Edge-TTS bulut IP'lerinde ara sira kopar: bir kez daha dene, sonra gTTS'e dus
+        for edge_deneme in range(2):
+            try:
+                mp3_buf = await asyncio.wait_for(_edge_mp3_al(metin), timeout=14.0)
+                if len(mp3_buf) >= 100:
+                    break
+            except Exception as edge_err:
+                print(f"[{istek_id}][EDGE-TTS #{edge_deneme + 1}] {edge_err!r}")
+                mp3_buf = bytearray()
 
         if len(mp3_buf) < 100:
             def _gtts_ram() -> bytes:
@@ -348,11 +378,14 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
                 return metin if transkript_gecerli_mi(metin) else ""
         return ""
 
-    try:
-        return await asyncio.to_thread(_transcribe)
-    except Exception as e:
-        print(f"[{istek_id}][GROQ STT HATA] {e}")
-        return ""
+    for deneme in range(2):
+        try:
+            return await asyncio.to_thread(_transcribe)
+        except Exception as e:
+            print(f"[{istek_id}][GROQ STT HATA #{deneme + 1}] {e}")
+            if deneme == 0:
+                await asyncio.sleep(0.4)
+    return ""
 
 
 async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = "") -> str:
@@ -591,7 +624,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         client = gemini_istemcisi()
         son_hata = None
 
-        for model_adi in ADAY_MODELLER:
+        for model_adi in modelleri_sirala():
             thinking = DUSUNME["cfg"] if ("3.8" in model_adi or "3.6" in model_adi or "3-flash" in model_adi) else None
             araclar_aktif = True
 
@@ -656,8 +689,14 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                     if "api_key_invalid" in hata_kucuk or "api key not valid" in hata_kucuk:
                         raise
 
-                    # 404 (model bulunamadi) ise ayni modeli tekrar deneme, hemen siradakine gec
+                    # 404 (model bulunamadi): 30 dk boyunca bu modeli atla, hemen siradakine gec
                     if "404" in hata_kucuk or "not_found" in hata_kucuk or "not found" in hata_kucuk:
+                        MODEL_COOLDOWN[model_adi] = time.time() + 1800
+                        break
+
+                    # 429 (kota/limit): 60 sn boyunca bu modeli atla, siradakini dene
+                    if "429" in hata_kucuk or "resource_exhausted" in hata_kucuk or "quota" in hata_kucuk:
+                        MODEL_COOLDOWN[model_adi] = time.time() + 60
                         break
 
                     # Ilk denemede hangi hata gelirse gelsin (tool/thinking/baglanti), 2. denemede saf modda tekrar dene
@@ -839,7 +878,25 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     cevap = cevabi_sigdir(cevap, x_max_pcm)
 
     t_tts = time.perf_counter()
-    yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm, istek_id=istek_id)
+    limit_pcm = x_max_pcm if x_max_pcm and x_max_pcm > 0 else VARSAYILAN_MAX_PCM
+    limit_pcm &= ~1
+
+    # Once SINIRSIZ seslendir, gercek uzunlugu olc. Cok uzunsa metni cumle sinirinda kisaltip tekrar
+    # seslendir: ses kelimenin ortasinda kesilmesin (eskiden PCM dogrudan kirpiliyordu).
+    yanit_pcm = await metni_pcm_yap(cevap, max_pcm=0, istek_id=istek_id)
+    for _tur in range(2):
+        if not yanit_pcm or len(yanit_pcm) <= limit_pcm:
+            break
+        oran = limit_pcm / float(len(yanit_pcm))
+        hedef = max(40, int(len(cevap) * oran * 0.90))
+        kisa = kisalt_cumle(cevap, hedef)
+        print(f"[{istek_id}][TTS] ses cok uzun ({len(yanit_pcm)} > {limit_pcm}), metin {len(cevap)} -> {len(kisa)} karakter")
+        if kisa == cevap:
+            break
+        cevap = kisa
+        yanit_pcm = await metni_pcm_yap(cevap, max_pcm=0, istek_id=istek_id)
+    if yanit_pcm and len(yanit_pcm) > limit_pcm:
+        yanit_pcm = yanit_pcm[:limit_pcm]  # son care
     print(f"[{istek_id}][TTS] sure={time.perf_counter() - t_tts:.1f}s pcm_bayt={len(yanit_pcm)}")
 
     guncel = durum_state["aktif_istek_id"] == istek_id
