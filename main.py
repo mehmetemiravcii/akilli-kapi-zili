@@ -26,11 +26,11 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
 ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 
-# Gemini 3 modellerinde "dusunme" suresi gecikmenin ana kaynagidir.
-# LOW = hizli yanit (onerilir). Kapatmak / varsayilana donmek icin Render'da GEMINI_THINKING_LEVEL=OFF yaz.
 THINKING_SEVIYE = os.environ.get("GEMINI_THINKING_LEVEL", "LOW").strip().upper()
 
 EMEKLI_MODELLER = {
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3-pro-preview",
     "gemini-2.5-flash",
     "gemini-2.5-pro",
     "gemini-2.0-flash",
@@ -42,21 +42,29 @@ EMEKLI_MODELLER = {
 ADAY_MODELLER = []
 for m in [
     ENV_MODEL,
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-2.5-flash-lite",
 ]:
     if m and m not in EMEKLI_MODELLER and m not in ADAY_MODELLER:
         ADAY_MODELLER.append(m)
 
 if not ADAY_MODELLER:
-    ADAY_MODELLER = ["gemini-3-flash-preview", "gemini-2.5-flash-lite"]
+    ADAY_MODELLER = [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+    ]
 
 AKTIF_MODEL = ADAY_MODELLER[0]
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
 VARSAYILAN_MAX_PCM = 960000  # ~30 saniye 16kHz kesintisiz ses
-KARAKTER_PER_SANIYE = 14     # Turkce TTS icin yaklasik konusma hizi (cumle sinirinda kisaltma icin)
+KARAKTER_PER_SANIYE = 14     # Turkce TTS icin yaklasik konusma hizi
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -99,6 +107,7 @@ durum_state = {
     "son_olay_zamani": "",
     "son_soru": "",
     "son_cevap": "",
+    "son_hata": "",
     "son_yanit_id": 0,
     "son_yanit_pcm": b"",
     "son_yanit_metin": "",
@@ -192,7 +201,6 @@ def sessizlik_kirp_pcm(pcm_bytes: bytes, esik: int = 180) -> bytes:
 
 
 def _frame_to_bytes(frame) -> bytes:
-    # PyAV AudioFrame -> ham s16 bayt (numpy ndarray'in dogru metodu tobytes'tir)
     return frame.to_ndarray().astype("<i2", copy=False).tobytes()
 
 
@@ -219,8 +227,6 @@ def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes
 
 
 def cevabi_sigdir(metin: str, max_pcm: int) -> str:
-    """Yanit, ESP32'nin ses tamponuna sigmayacak kadar uzunsa CUMLE SINIRINDA kisaltir.
-    Boylece ses ortadan (kelimenin ortasinda) kesilmez."""
     metin = (metin or "").strip()
     sinir_pcm = max_pcm if (max_pcm and max_pcm > 0) else VARSAYILAN_MAX_PCM
     saniye = sinir_pcm / float(TTS_SAMPLE_RATE * 2)
@@ -346,6 +352,46 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
         return await asyncio.to_thread(_transcribe)
     except Exception as e:
         print(f"[{istek_id}][GROQ STT HATA] {e}")
+        return ""
+
+
+async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = "") -> str:
+    if not GROQ_API_KEY or not soru:
+        return ""
+
+    def _chat() -> str:
+        payload = json.dumps({
+            "model": "llama-3.3-70b-versatile",
+            "messages": [
+                {"role": "system", "content": sistem_talimati},
+                {"role": "user", "content": soru},
+            ],
+            "temperature": 0.4,
+            "max_tokens": 220,
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/chat/completions",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+                "User-Agent": "SentioAssistant/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            if resp.status == 200:
+                veri = json.loads(resp.read().decode("utf-8"))
+                secenekler = veri.get("choices") or []
+                if secenekler:
+                    return temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
+        return ""
+
+    try:
+        return await asyncio.to_thread(_chat)
+    except Exception as e:
+        print(f"[{istek_id}][GROQ LLM YEDEK HATA] {e}")
         return ""
 
 
@@ -476,7 +522,6 @@ def temiz_ses_metni(metin: str) -> str:
     return t
 
 
-# ---- Gemini istemcisi: her istekte yeniden olusturmak yerine tek sefer olusturulup tekrar kullanilir ----
 _gemini_istemci = None
 
 
@@ -496,7 +541,6 @@ def _dusunme_ayari():
     try:
         return types.ThinkingConfig(thinking_level=THINKING_SEVIYE)
     except Exception as e:
-        # Kurulu google-genai surumu bu alani desteklemiyorsa sessizce devre disi birak
         print(f"[BILGI] thinking_level desteklenmiyor, varsayilan kullanilacak: {e}")
         return None
 
@@ -546,11 +590,12 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
     def _istek_gonder() -> tuple[str, str, str]:
         global AKTIF_MODEL
         client = gemini_istemcisi()
-        thinking = DUSUNME["cfg"]
         son_hata = None
 
         for model_adi in ADAY_MODELLER:
+            thinking = DUSUNME["cfg"] if ("3.8" in model_adi or "3.6" in model_adi or "3-flash" in model_adi) else None
             araclar_aktif = True
+
             for deneme in range(2):
                 try:
                     if transkript:
@@ -601,37 +646,31 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                         cevap = temiz_ses_metni(str(veri.get("cevap", ""))) or "Anlaşıldı."
                         komut = str(veri.get("komut", "YOK")).strip().upper()
                         return soru, cevap, komut
-                    break  # Bos yanit geldi: siradaki modele gec
+                    break
                 except Exception as e:
                     son_hata = e
                     hata_str = str(e)
                     hata_kucuk = hata_str.lower()
                     print(f"[{istek_id}][MODEL DENEME {model_adi} #{deneme + 1}] {type(e).__name__}: {hata_str}")
 
-                    # API anahtari gecersizse diger modelleri denemeye gerek yok
-                    if "api_key_invalid" in hata_kucuk or "403" in hata_kucuk or "api key" in hata_kucuk:
+                    # Sadece API anahtari tamamen gecersizse donguyu durdur
+                    if "api_key_invalid" in hata_kucuk or "api key not valid" in hata_kucuk:
                         raise
 
-                    # 400 / parametre hatasinda thinking ve google_search'u kapatip ayni modeli saf halde tekrar dene
-                    if deneme == 0 and any(
-                        k in hata_kucuk
-                        for k in ["400", "invalid_argument", "thinking", "search", "tool", "unsupported"]
-                    ):
+                    # 404 (model bulunamadi) ise ayni modeli tekrar deneme, hemen siradakine gec
+                    if "404" in hata_kucuk or "not_found" in hata_kucuk or "not found" in hata_kucuk:
+                        break
+
+                    # Ilk denemede hangi hata gelirse gelsin (tool/thinking/baglanti), 2. denemede saf modda tekrar dene
+                    if deneme == 0:
+                        if thinking is not None and "thinking" in hata_kucuk:
+                            DUSUNME["cfg"] = None
                         thinking = None
-                        DUSUNME["cfg"] = None
                         araclar_aktif = False
+                        if any(k in hata_kucuk for k in ["connect", "ssl", "protocol", "disconnected", "reset", "eof", "broken pipe"]):
+                            client = gemini_istemcisi(yenile=True)
                         continue
 
-                    # Baglanti/SSL/soket kopmasinda istemci havuzunu yenile
-                    if any(
-                        k in hata_kucuk
-                        for k in ["connect", "ssl", "protocol", "disconnected", "reset", "eof", "broken pipe"]
-                    ):
-                        client = gemini_istemcisi(yenile=True)
-                        if deneme == 0:
-                            continue
-
-                    # Kota, 404, 503 veya ikinci deneme hatasinda siradaki modele gec
                     break
 
         if son_hata:
@@ -641,18 +680,59 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
     try:
         t_gem = time.perf_counter()
         sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=40.0)
+        durum_state["son_hata"] = ""
         print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} sure={time.perf_counter() - t_gem:.1f}s")
         return sonuc
     except asyncio.TimeoutError:
+        durum_state["son_hata"] = "Gemini zaman aşımı (40 sn)"
+        hareket_ekle("HATA", f"[{istek_id}] Gemini zaman aşımı")
         return transkript, "Sunucu şu an çok yoğun görünüyor, biraz sonra tekrar sorar mısın?", "YOK"
     except Exception as e:
-        hata_metni = str(e)
-        print(f"[{istek_id}][GEMINI HATA] {type(e).__name__}: {hata_metni}")
-        if "API_KEY_INVALID" in hata_metni or "403" in hata_metni or "API key" in hata_metni:
+        hata_metni = f"{type(e).__name__}: {e}"
+        durum_state["son_hata"] = hata_metni[:220]
+        print(f"[{istek_id}][GEMINI HATA] {hata_metni}")
+        hareket_ekle("HATA", f"[{istek_id}] {hata_metni[:180]}")
+
+        # Gemini tamamen ulasilamazsa ve Groq anahtari varsa soruyu cevapsiz birakma
+        if transkript and GROQ_API_KEY:
+            yedek_istek = (
+                f"Soru: {transkript}\n\nGüncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}"
+                if web_baglam
+                else transkript
+            )
+            yedek_cevap = await groq_metin_yanitla(yedek_istek, sohbet_talimati, istek_id=istek_id)
+            if yedek_cevap:
+                return transkript, yedek_cevap, "YOK"
+
+        if "API_KEY_INVALID" in hata_metni or "API key not valid" in hata_metni:
             return transkript, "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
         if "429" in hata_metni or "RESOURCE_EXHAUSTED" in hata_metni or "quota" in hata_metni.lower():
             return transkript, "Gemini kullanım kotası doldu, biraz sonra tekrar dene.", "YOK"
         return transkript, "Bağlantıda anlık bir aksaklık oldu, tekrar sorar mısın?", "YOK"
+
+
+# ==================== DIAGNOSTIK TEST UC NOKTASI ====================
+@app.get("/ai-test")
+async def ai_test():
+    if not GEMINI_API_KEY:
+        return JSONResponse({"ok": False, "hata": "GEMINI_API_KEY tanımlı değil"}, status_code=500)
+
+    def _test():
+        client = gemini_istemcisi(yenile=True)
+        hatalar = {}
+        for m in ADAY_MODELLER:
+            try:
+                r = client.models.generate_content(
+                    model=m,
+                    contents="Sadece 'Sentio hazır' yaz.",
+                )
+                return {"ok": True, "model": m, "cevap": (r.text or "").strip(), "denenen_hatalar": hatalar}
+            except Exception as e:
+                hatalar[m] = f"{type(e).__name__}: {str(e)[:180]}"
+        return {"ok": False, "hatalar": hatalar}
+
+    sonuc = await asyncio.to_thread(_test)
+    return JSONResponse(sonuc, status_code=200 if sonuc.get("ok") else 502)
 
 
 # ==================== ESP32-S3 UC NOKTALARI ====================
@@ -744,14 +824,12 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     wav_veri = pcm_to_wav(ham_pcm, 16000)
     soru, cevap, komut = await gemini_sesli_yanitla(wav_veri, istek_id=istek_id)
 
-    # Ses tamponuna sigmayacak kadar uzun yanitlari cumle sinirinda kisalt (ses ortadan kesilmesin)
     cevap = cevabi_sigdir(cevap, x_max_pcm)
 
     t_tts = time.perf_counter()
     yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm, istek_id=istek_id)
     print(f"[{istek_id}][TTS] sure={time.perf_counter() - t_tts:.1f}s pcm_bayt={len(yanit_pcm)}")
 
-    # Bu istek islenirken daha yeni bir soru geldiyse bu yanit ESKI'dir: ortak durumu ezmesin
     guncel = durum_state["aktif_istek_id"] == istek_id
 
     if guncel:
@@ -879,6 +957,7 @@ async def panel_hareket_temizle():
     durum_state["hareketler"].clear()
     durum_state["son_soru"] = ""
     durum_state["son_cevap"] = ""
+    durum_state["son_hata"] = ""
     return {"ok": True}
 
 
@@ -892,6 +971,7 @@ async def panel_durum():
         "olay_saat": durum_state["son_olay_zamani"],
         "son_soru": durum_state["son_soru"],
         "son_cevap": durum_state["son_cevap"],
+        "son_hata": durum_state["son_hata"],
         "foto_var": len(kamera_state["jpeg"]) > 0,
         "foto_saat": kamera_state["saat"],
         "api_hazir": bool(GEMINI_API_KEY),
@@ -1107,6 +1187,7 @@ async def ana_sayfa():
   .tag.SORU { background: rgba(251,191,36,0.18); color: #fcd34d; }
   .tag.ZIL { background: rgba(245,158,11,0.2); color: #fbbf24; }
   .tag.ACIL { background: rgba(239,68,68,0.2); color: #f87171; }
+  .tag.HATA { background: rgba(239,68,68,0.25); color: #fca5a5; }
   .tag.AI { background: rgba(6,182,212,0.2); color: #22d3ee; }
   .tag.KOMUT { background: rgba(168,85,247,0.22); color: #c084fc; }
   .tag.KAMERA { background: rgba(59,130,246,0.2); color: #60a5fa; }
@@ -1221,8 +1302,6 @@ function escHtml(str) {
 }
 
 async function yenile() {
-  // Onceki istek bitmeden yenisini baslatma (yavas sunucuda istekler ust uste binip gecikmeyi artirir)
-  // Sekme gizliyken de sunucuyu yorma
   if (yenileniyor || document.hidden) return;
   yenileniyor = true;
   try {
@@ -1348,8 +1427,6 @@ yenile();
 
 
 if __name__ == "__main__":
-    # Render'da genelde "uvicorn main:app --host 0.0.0.0 --port $PORT" komutu kullanilir.
-    # Dogrudan "python main.py" ile calistirilirsa keep-alive suresi uzatilir.
     import uvicorn
 
     uvicorn.run(
