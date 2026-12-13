@@ -44,12 +44,13 @@ for m in [
     ENV_MODEL,
     "gemini-3-flash-preview",
     "gemini-3.1-flash-lite-preview",
+    "gemini-2.5-flash-lite",
 ]:
     if m and m not in EMEKLI_MODELLER and m not in ADAY_MODELLER:
         ADAY_MODELLER.append(m)
 
 if not ADAY_MODELLER:
-    ADAY_MODELLER = ["gemini-3-flash-preview"]
+    ADAY_MODELLER = ["gemini-3-flash-preview", "gemini-2.5-flash-lite"]
 
 AKTIF_MODEL = ADAY_MODELLER[0]
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
@@ -479,12 +480,12 @@ def temiz_ses_metni(metin: str) -> str:
 _gemini_istemci = None
 
 
-def gemini_istemcisi():
+def gemini_istemcisi(yenile: bool = False):
     global _gemini_istemci
-    if _gemini_istemci is None:
+    if _gemini_istemci is None or yenile:
         _gemini_istemci = genai.Client(
             api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=18000),
+            http_options=types.HttpOptions(timeout=25000),
         )
     return _gemini_istemci
 
@@ -549,7 +550,8 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         son_hata = None
 
         for model_adi in ADAY_MODELLER:
-            for _deneme in range(2):
+            araclar_aktif = True
+            for deneme in range(2):
                 try:
                     if transkript:
                         istek_metni = transkript
@@ -561,7 +563,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                                 f"Güncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}\n\n"
                                 "Yukarıdaki güncel verilere dayanarak soruyu doğrudan ve doğru şekilde yanıtla."
                             )
-                        elif guncel_soru:
+                        elif guncel_soru and araclar_aktif:
                             araclar = [types.Tool(google_search=types.GoogleSearch())]
 
                         cfg = types.GenerateContentConfig(
@@ -601,28 +603,36 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                         return soru, cevap, komut
                     break  # Bos yanit geldi: siradaki modele gec
                 except Exception as e:
+                    son_hata = e
                     hata_str = str(e)
                     hata_kucuk = hata_str.lower()
+                    print(f"[{istek_id}][MODEL DENEME {model_adi} #{deneme + 1}] {type(e).__name__}: {hata_str}")
 
-                    # Model dusunme ayarini desteklemiyorsa: ayari kapatip ayni modeli tekrar dene
-                    if thinking is not None and "thinking" in hata_kucuk:
-                        print(f"[{istek_id}][THINKING KAPATILDI] {hata_str[:160]}")
+                    # API anahtari gecersizse diger modelleri denemeye gerek yok
+                    if "api_key_invalid" in hata_kucuk or "403" in hata_kucuk or "api key" in hata_kucuk:
+                        raise
+
+                    # 400 / parametre hatasinda thinking ve google_search'u kapatip ayni modeli saf halde tekrar dene
+                    if deneme == 0 and any(
+                        k in hata_kucuk
+                        for k in ["400", "invalid_argument", "thinking", "search", "tool", "unsupported"]
+                    ):
                         thinking = None
                         DUSUNME["cfg"] = None
+                        araclar_aktif = False
                         continue
 
-                    son_hata = e
-                    print(f"[{istek_id}][MODEL DENEME {model_adi}] {hata_str}")
+                    # Baglanti/SSL/soket kopmasinda istemci havuzunu yenile
                     if any(
                         k in hata_kucuk
-                        for k in [
-                            "404", "not_found", "not found",
-                            "429", "resource_exhausted", "quota",
-                            "timeout", "timed out", "deadline", "503", "unavailable",
-                        ]
+                        for k in ["connect", "ssl", "protocol", "disconnected", "reset", "eof", "broken pipe"]
                     ):
-                        break  # Siradaki modele gec
-                    raise
+                        client = gemini_istemcisi(yenile=True)
+                        if deneme == 0:
+                            continue
+
+                    # Kota, 404, 503 veya ikinci deneme hatasinda siradaki modele gec
+                    break
 
         if son_hata:
             raise son_hata
@@ -637,7 +647,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         return transkript, "Sunucu şu an çok yoğun görünüyor, biraz sonra tekrar sorar mısın?", "YOK"
     except Exception as e:
         hata_metni = str(e)
-        print(f"[{istek_id}][GEMINI HATA] {hata_metni}")
+        print(f"[{istek_id}][GEMINI HATA] {type(e).__name__}: {hata_metni}")
         if "API_KEY_INVALID" in hata_metni or "403" in hata_metni or "API key" in hata_metni:
             return transkript, "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
         if "429" in hata_metni or "RESOURCE_EXHAUSTED" in hata_metni or "quota" in hata_metni.lower():
