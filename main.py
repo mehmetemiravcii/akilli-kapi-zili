@@ -37,14 +37,14 @@ EMEKLI_MODELLER = {
 ADAY_MODELLER = []
 for m in [
     ENV_MODEL,
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-3.6-flash",
-    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview",
 ]:
     if m and m not in EMEKLI_MODELLER and m not in ADAY_MODELLER:
         ADAY_MODELLER.append(m)
+
+if not ADAY_MODELLER:
+    ADAY_MODELLER = ["gemini-3-flash-preview"]
 
 AKTIF_MODEL = ADAY_MODELLER[0]
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
@@ -95,6 +95,7 @@ durum_state = {
     "son_yanit_id": 0,
     "son_yanit_pcm": b"",
     "son_yanit_metin": "",
+    "aktif_istek_id": "",
     "hareketler": [],
 }
 
@@ -136,6 +137,14 @@ def durum_guncelle(
     else:
         durum_state["bekleyen_pcm"] = b""
         durum_state["ses_var"] = False
+
+
+def yeni_soru_icin_temizle(istek_id: str):
+    durum_state["aktif_istek_id"] = istek_id
+    durum_state["bekleyen_pcm"] = b""
+    durum_state["ses_var"] = False
+    durum_state["son_yanit_pcm"] = b""
+    durum_state["son_yanit_metin"] = ""
 
 
 # ==================== SIFIR DISK I/O BELLEK ICI SES MOTORU ====================
@@ -185,19 +194,19 @@ def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes
             if not isinstance(resampled, list):
                 resampled = [resampled] if resampled is not None else []
             for r_frame in resampled:
-                out_buf.extend(r_frame.to_ndarray().tobytes())
+                out_buf.extend(r_frame.to_ndarray().to_bytes())
 
         flushed = resampler.resample(None)
         if flushed:
             if not isinstance(flushed, list):
                 flushed = [flushed]
             for r_frame in flushed:
-                out_buf.extend(r_frame.to_ndarray().tobytes())
+                out_buf.extend(r_frame.to_ndarray().to_bytes())
 
     return sessizlik_kirp_pcm(bytes(out_buf))
 
 
-async def metni_pcm_yap(metin: str, max_pcm: int = 0) -> bytes:
+async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "") -> bytes:
     try:
         mp3_buf = bytearray()
         try:
@@ -206,7 +215,7 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0) -> bytes:
                 if parca["type"] == "audio":
                     mp3_buf.extend(parca["data"])
         except Exception as edge_err:
-            print(f"[EDGE-TTS YEDEK] {edge_err}")
+            print(f"[{istek_id}][EDGE-TTS YEDEK] {edge_err}")
             mp3_buf.clear()
 
         if len(mp3_buf) < 100:
@@ -223,7 +232,7 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0) -> bytes:
             pcm_veri = pcm_veri[: (max_pcm & ~1)]
         return pcm_veri
     except Exception as e:
-        print(f"[TTS HATA] {e}")
+        print(f"[{istek_id}][TTS HATA] {e}")
         return b""
 
 
@@ -250,7 +259,7 @@ def transkript_gecerli_mi(metin: str) -> bool:
     return True
 
 
-async def groq_ses_coz(wav_bytes: bytes) -> str:
+async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
     if not GROQ_API_KEY:
         return ""
 
@@ -287,7 +296,7 @@ async def groq_ses_coz(wav_bytes: bytes) -> str:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=14.0) as resp:
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
             if resp.status == 200:
                 veri = json.loads(resp.read().decode("utf-8"))
                 metin = str(veri.get("text", "")).strip()
@@ -297,7 +306,7 @@ async def groq_ses_coz(wav_bytes: bytes) -> str:
     try:
         return await asyncio.to_thread(_transcribe)
     except Exception as e:
-        print(f"[GROQ STT HATA] {e}")
+        print(f"[{istek_id}][GROQ STT HATA] {e}")
         return ""
 
 
@@ -323,7 +332,7 @@ def arama_sorgusu_hazirla(transkript: str) -> str:
     return transkript
 
 
-async def tavily_web_ara(sorgu: str) -> str:
+async def tavily_web_ara(sorgu: str, istek_id: str = "") -> str:
     if not TAVILY_API_KEY or not sorgu:
         return ""
 
@@ -345,7 +354,7 @@ async def tavily_web_ara(sorgu: str) -> str:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
             if resp.status == 200:
                 veri = json.loads(resp.read().decode("utf-8"))
                 parcalar = []
@@ -363,7 +372,7 @@ async def tavily_web_ara(sorgu: str) -> str:
     try:
         return await asyncio.to_thread(_ara)
     except Exception as e:
-        print(f"[TAVILY HATA] {e}")
+        print(f"[{istek_id}][TAVILY HATA] {e}")
         return ""
 
 
@@ -428,13 +437,14 @@ def temiz_ses_metni(metin: str) -> str:
     return t
 
 
-async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
+async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[str, str, str]:
     global AKTIF_MODEL
 
     if not GEMINI_API_KEY:
         return "", "Render ayarlarında GEMINI_API_KEY tanımlı değil.", "YOK"
 
-    transkript = await groq_ses_coz(wav_bytes)
+    transkript = await groq_ses_coz(wav_bytes, istek_id=istek_id)
+    print(f"[{istek_id}][STT] transkript='{transkript}'")
 
     if transkript:
         komut_sonuc = hizli_komut_bul(transkript)
@@ -445,7 +455,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
     guncel_soru = canli_arama_gerekli_mi(transkript)
     web_baglam = ""
     if transkript and TAVILY_API_KEY and guncel_soru:
-        web_baglam = await tavily_web_ara(arama_sorgusu_hazirla(transkript))
+        web_baglam = await tavily_web_ara(arama_sorgusu_hazirla(transkript), istek_id=istek_id)
 
     sohbet_talimati = (
         f"Sen Sentio adında akıllı kapı zili ve ev asistanı robotsun. Şu anki tarih ve saat: {tr_tarih_uzun()}. "
@@ -466,7 +476,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
         global AKTIF_MODEL
         client = genai.Client(
             api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=20000),
+            http_options=types.HttpOptions(timeout=18000),
         )
 
         son_hata = None
@@ -521,7 +531,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
             except Exception as e:
                 son_hata = e
                 hata_str = str(e)
-                print(f"[MODEL DENEME {model_adi}] {hata_str}")
+                print(f"[{istek_id}][MODEL DENEME {model_adi}] {hata_str}")
                 if any(
                     k in hata_str.lower()
                     for k in [
@@ -538,12 +548,12 @@ async def gemini_sesli_yanitla(wav_bytes: bytes) -> tuple[str, str, str]:
         return transkript, "Sesini tam anlayamadım, tekrar söyler misin?", "YOK"
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=50.0)
+        return await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=40.0)
     except asyncio.TimeoutError:
         return transkript, "Sunucu şu an çok yoğun görünüyor, biraz sonra tekrar sorar mısın?", "YOK"
     except Exception as e:
         hata_metni = str(e)
-        print(f"[GEMINI HATA] {hata_metni}")
+        print(f"[{istek_id}][GEMINI HATA] {hata_metni}")
         if "API_KEY_INVALID" in hata_metni or "403" in hata_metni or "API key" in hata_metni:
             return transkript, "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
         if "429" in hata_metni or "RESOURCE_EXHAUSTED" in hata_metni or "quota" in hata_metni.lower():
@@ -562,6 +572,7 @@ async def durum_getir():
         "metin": durum_state["metin"],
         "ses_var": durum_state["ses_var"],
         "son_yanit_id": durum_state["son_yanit_id"],
+        "aktif_istek_id": durum_state["aktif_istek_id"],
     }
 
 
@@ -590,26 +601,7 @@ async def ses_pcm_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
 
 @app.get("/son-yanit-ses")
 async def son_yanit_ses_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
-    pcm = durum_state["son_yanit_pcm"]
-    metin = durum_state["son_yanit_metin"]
-    yid = durum_state["son_yanit_id"]
-
-    if not pcm:
-        return Response(status_code=204)
-
-    if x_max_pcm > 0 and len(pcm) > x_max_pcm:
-        pcm = pcm[: (x_max_pcm & ~1)]
-
-    return Response(
-        content=pcm,
-        media_type="application/octet-stream",
-        headers={
-            "x-sample-rate": str(TTS_SAMPLE_RATE),
-            "X-Reply-Id": str(yid),
-            "X-Reply-Text": header_metin_kodla(metin),
-            "Content-Length": str(len(pcm)),
-        },
-    )
+    return Response(status_code=204)
 
 
 @app.post("/zil")
@@ -638,25 +630,31 @@ async def acil_durum_bildir():
 
 @app.post("/sesli-sor")
 async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
+    istek_id = uuid.uuid4().hex[:8]
     ham_pcm = await request.body()
+    print(f"[{istek_id}][/sesli-sor] gelen_pcm_bayt={len(ham_pcm)}")
+
     if len(ham_pcm) < 1600:
-        return JSONResponse({"metin": "Ses çok kısa, tuşa basılı tutup tekrar konuş."})
+        return JSONResponse(
+            {"request_id": istek_id, "metin": "Ses çok kısa, tuşa basılı tutup tekrar konuş."},
+            headers={"X-Request-Id": istek_id},
+        )
 
+    yeni_soru_icin_temizle(istek_id)
     wav_veri = pcm_to_wav(ham_pcm, 16000)
-    soru, cevap, komut = await gemini_sesli_yanitla(wav_veri)
-
-    yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm)
+    soru, cevap, komut = await gemini_sesli_yanitla(wav_veri, istek_id=istek_id)
+    yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm, istek_id=istek_id)
 
     if soru:
         durum_state["son_soru"] = soru
         durum_state["son_cevap"] = cevap
-        hareket_ekle("SORU", soru)
+        hareket_ekle("SORU", f"[{istek_id}] {soru}")
 
     if komut and komut != "YOK":
         komutu_uygula(komut)
-        hareket_ekle("AI", f"[{komut}] {cevap}")
+        hareket_ekle("AI", f"[{istek_id}][{komut}] {cevap}")
     else:
-        hareket_ekle("AI", cevap)
+        hareket_ekle("AI", f"[{istek_id}] {cevap}")
         durum_state["tur"] = "HAZIR"
         durum_state["ifade"] = "NORMAL"
         durum_state["metin"] = "Dinlemek için tuşa basılı tutun"
@@ -665,18 +663,23 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
         durum_state["son_yanit_id"] += 1
         durum_state["son_yanit_pcm"] = yanit_pcm
         durum_state["son_yanit_metin"] = cevap
+        print(f"[{istek_id}][/sesli-sor] yanit_id={durum_state['son_yanit_id']} pcm_bayt={len(yanit_pcm)} cevap='{cevap[:60]}'")
         return Response(
             content=yanit_pcm,
             media_type="application/octet-stream",
             headers={
                 "x-sample-rate": str(TTS_SAMPLE_RATE),
+                "X-Request-Id": istek_id,
                 "X-Reply-Id": str(durum_state["son_yanit_id"]),
                 "X-Reply-Text": header_metin_kodla(cevap),
                 "Content-Length": str(len(yanit_pcm)),
             },
         )
 
-    return JSONResponse({"soru": soru, "metin": cevap})
+    return JSONResponse(
+        {"request_id": istek_id, "soru": soru, "metin": cevap},
+        headers={"X-Request-Id": istek_id},
+    )
 
 
 # ==================== ESP32-CAM UC NOKTALARI ====================
@@ -1217,3 +1220,4 @@ yenile();
 </script>
 </body>
 </html>"""
+```[cite: 7, 8]
