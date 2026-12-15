@@ -26,7 +26,8 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
 ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 
-THINKING_SEVIYE = os.environ.get("GEMINI_THINKING_LEVEL", "LOW").strip().upper()
+# Varsayilan OFF: kapı zili sorularında 504 zaman aşımını önler
+THINKING_SEVIYE = os.environ.get("GEMINI_THINKING_LEVEL", "OFF").strip().upper()
 
 EMEKLI_MODELLER = {
     "gemini-3.1-flash-lite-preview",
@@ -62,8 +63,7 @@ if not ADAY_MODELLER:
 
 AKTIF_MODEL = ADAY_MODELLER[0]
 
-# Calismayan (404) veya kotasi dolan modeller her istekte tekrar denenip zaman kaybettirmesin:
-# model_adi -> bu zamana (time.time()) kadar atla
+# Calismayan (404), kotasi dolan (429) veya 504 veren modeller gecici olarak atlanir:
 MODEL_COOLDOWN: dict[str, float] = {}
 
 
@@ -72,7 +72,7 @@ def modelleri_sirala() -> list[str]:
     simdi = time.time()
     uygun = [m for m in ADAY_MODELLER if MODEL_COOLDOWN.get(m, 0.0) <= simdi]
     if not uygun:
-        uygun = list(ADAY_MODELLER)  # hepsi beklemedeyse yine de hepsini dene
+        uygun = list(ADAY_MODELLER)
     if AKTIF_MODEL in uygun:
         uygun.remove(AKTIF_MODEL)
         uygun.insert(0, AKTIF_MODEL)
@@ -82,8 +82,6 @@ def modelleri_sirala() -> list[str]:
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
 VARSAYILAN_MAX_PCM = 576000  # ~18 saniye 16kHz kesintisiz ses
-# Sadece ON siniri icin (cok uzun metni TTS'e gondermeden kes). Asil sigdirma, sesin gercek
-# uzunlugu olculup gerekirse metin kisaltilarak yapilir (bkz. sesli_sor).
 KARAKTER_PER_SANIYE = 20
 
 TR_TZ = timezone(timedelta(hours=3))
@@ -283,7 +281,6 @@ async def _edge_mp3_al(metin: str) -> bytearray:
 async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "") -> bytes:
     try:
         mp3_buf = bytearray()
-        # Edge-TTS bulut IP'lerinde ara sira kopar: bir kez daha dene, sonra gTTS'e dus
         for edge_deneme in range(2):
             try:
                 mp3_buf = await asyncio.wait_for(_edge_mp3_al(metin), timeout=14.0)
@@ -413,7 +410,7 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
             if resp.status == 200:
                 veri = json.loads(resp.read().decode("utf-8"))
                 secenekler = veri.get("choices") or []
@@ -472,7 +469,7 @@ async def tavily_web_ara(sorgu: str, istek_id: str = "") -> str:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
             if resp.status == 200:
                 veri = json.loads(resp.read().decode("utf-8"))
                 parcalar = []
@@ -561,9 +558,10 @@ _gemini_istemci = None
 def gemini_istemcisi(yenile: bool = False):
     global _gemini_istemci
     if _gemini_istemci is None or yenile:
+        # 8000 ms (8 sn): Yavas/takilan model 24 sn bekletmeden siradaki modele gecer
         _gemini_istemci = genai.Client(
             api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=25000),
+            http_options=types.HttpOptions(timeout=8000),
         )
     return _gemini_istemci
 
@@ -618,6 +616,16 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         "komut alanına sadece şu değerlerden birini yaz: "
         "FOTO_CEK, MOD_UYKU, MOD_MUTLU, MOD_NORMAL, ZIL_CAL, ACIL_DURUM, SIFIRLA veya YOK."
     )
+
+    async def _groq_yedek_dene() -> str:
+        if transkript and GROQ_API_KEY:
+            yedek_istek = (
+                f"Soru: {transkript}\n\nGüncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}"
+                if web_baglam
+                else transkript
+            )
+            return await groq_metin_yanitla(yedek_istek, sohbet_talimati, istek_id=istek_id)
+        return ""
 
     def _istek_gonder() -> tuple[str, str, str]:
         global AKTIF_MODEL
@@ -699,7 +707,13 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                         MODEL_COOLDOWN[model_adi] = time.time() + 60
                         break
 
-                    # Ilk denemede hangi hata gelirse gelsin (tool/thinking/baglanti), 2. denemede saf modda tekrar dene
+                    # 504 / 503 / zaman asimi: ayni modeli 2. kez bekletme, 3 dk atla ve hemen siradaki modele gec
+                    if any(k in hata_kucuk for k in ["504", "503", "deadline", "timed out", "timeout", "unavailable"]):
+                        MODEL_COOLDOWN[model_adi] = time.time() + 180
+                        client = gemini_istemcisi(yenile=True)
+                        break
+
+                    # Diger gecici hatalarda 2. denemede arac/thinking kapali saf modda dene
                     if deneme == 0:
                         if thinking is not None and "thinking" in hata_kucuk:
                             DUSUNME["cfg"] = None
@@ -717,13 +731,16 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
     try:
         t_gem = time.perf_counter()
-        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=40.0)
+        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=22.0)
         durum_state["son_hata"] = ""
         print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} sure={time.perf_counter() - t_gem:.1f}s")
         return sonuc
     except asyncio.TimeoutError:
-        durum_state["son_hata"] = "Gemini zaman aşımı (40 sn)"
-        hareket_ekle("HATA", f"[{istek_id}] Gemini zaman aşımı")
+        durum_state["son_hata"] = "Gemini zaman aşımı (22 sn)"
+        hareket_ekle("HATA", f"[{istek_id}] Gemini zaman aşımı, Groq yedeğe geçildi")
+        yedek_cevap = await _groq_yedek_dene()
+        if yedek_cevap:
+            return transkript, yedek_cevap, "YOK"
         return transkript, "Sunucu şu an çok yoğun görünüyor, biraz sonra tekrar sorar mısın?", "YOK"
     except Exception as e:
         hata_metni = f"{type(e).__name__}: {e}"
@@ -731,16 +748,9 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         print(f"[{istek_id}][GEMINI HATA] {hata_metni}")
         hareket_ekle("HATA", f"[{istek_id}] {hata_metni[:180]}")
 
-        # Gemini tamamen ulasilamazsa ve Groq anahtari varsa soruyu cevapsiz birakma
-        if transkript and GROQ_API_KEY:
-            yedek_istek = (
-                f"Soru: {transkript}\n\nGüncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}"
-                if web_baglam
-                else transkript
-            )
-            yedek_cevap = await groq_metin_yanitla(yedek_istek, sohbet_talimati, istek_id=istek_id)
-            if yedek_cevap:
-                return transkript, yedek_cevap, "YOK"
+        yedek_cevap = await _groq_yedek_dene()
+        if yedek_cevap:
+            return transkript, yedek_cevap, "YOK"
 
         if "API_KEY_INVALID" in hata_metni or "API key not valid" in hata_metni:
             return transkript, "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
@@ -881,8 +891,6 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     limit_pcm = x_max_pcm if x_max_pcm and x_max_pcm > 0 else VARSAYILAN_MAX_PCM
     limit_pcm &= ~1
 
-    # Once SINIRSIZ seslendir, gercek uzunlugu olc. Cok uzunsa metni cumle sinirinda kisaltip tekrar
-    # seslendir: ses kelimenin ortasinda kesilmesin (eskiden PCM dogrudan kirpiliyordu).
     yanit_pcm = await metni_pcm_yap(cevap, max_pcm=0, istek_id=istek_id)
     for _tur in range(2):
         if not yanit_pcm or len(yanit_pcm) <= limit_pcm:
@@ -896,7 +904,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
         cevap = kisa
         yanit_pcm = await metni_pcm_yap(cevap, max_pcm=0, istek_id=istek_id)
     if yanit_pcm and len(yanit_pcm) > limit_pcm:
-        yanit_pcm = yanit_pcm[:limit_pcm]  # son care
+        yanit_pcm = yanit_pcm[:limit_pcm]
     print(f"[{istek_id}][TTS] sure={time.perf_counter() - t_tts:.1f}s pcm_bayt={len(yanit_pcm)}")
 
     guncel = durum_state["aktif_istek_id"] == istek_id
