@@ -26,16 +26,15 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
 ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 
-# Varsayilan OFF: kapı zili sorularında 504 zaman aşımını önler
 THINKING_SEVIYE = os.environ.get("GEMINI_THINKING_LEVEL", "OFF").strip().upper()
 
 EMEKLI_MODELLER = {
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-3.1-flash-lite-preview",
     "gemini-3-pro-preview",
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
     "gemini-1.5-flash",
     "gemini-1.5-pro",
 }
@@ -43,27 +42,24 @@ EMEKLI_MODELLER = {
 ADAY_MODELLER = []
 for m in [
     ENV_MODEL,
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-3-flash-preview",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
 ]:
     if m and m not in EMEKLI_MODELLER and m not in ADAY_MODELLER:
         ADAY_MODELLER.append(m)
 
 if not ADAY_MODELLER:
     ADAY_MODELLER = [
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
         "gemini-3-flash-preview",
+        "gemini-2.0-flash",
     ]
 
 AKTIF_MODEL = ADAY_MODELLER[0]
-
-# Calismayan (404), kotasi dolan (429) veya 504 veren modeller gecici olarak atlanir:
 MODEL_COOLDOWN: dict[str, float] = {}
 
 
@@ -81,7 +77,7 @@ def modelleri_sirala() -> list[str]:
 
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
-VARSAYILAN_MAX_PCM = 576000  # ~18 saniye 16kHz kesintisiz ses
+VARSAYILAN_MAX_PCM = 576000
 KARAKTER_PER_SANIYE = 20
 
 TR_TZ = timezone(timedelta(hours=3))
@@ -245,7 +241,6 @@ def mp3_bytes_to_pcm(mp3_bytes: bytes, hedef_hz: int = TTS_SAMPLE_RATE) -> bytes
 
 
 def kisalt_cumle(metin: str, max_karakter: int) -> str:
-    """Metni CUMLE (olmazsa kelime) sinirinda kisaltir; kelimenin ortasinda kesmez."""
     metin = (metin or "").strip()
     max_karakter = max(30, int(max_karakter))
     if len(metin) <= max_karakter:
@@ -263,7 +258,6 @@ def kisalt_cumle(metin: str, max_karakter: int) -> str:
 
 
 def cevabi_sigdir(metin: str, max_pcm: int) -> str:
-    """Cok uzun yanitlari TTS'e gondermeden once kaba sekilde sinirlar."""
     sinir_pcm = max_pcm if (max_pcm and max_pcm > 0) else VARSAYILAN_MAX_PCM
     saniye = sinir_pcm / float(TTS_SAMPLE_RATE * 2)
     return kisalt_cumle(metin, int(saniye * KARAKTER_PER_SANIYE))
@@ -390,32 +384,38 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
         return ""
 
     def _chat() -> str:
-        payload = json.dumps({
-            "model": "llama-3.3-70b-versatile",
-            "messages": [
-                {"role": "system", "content": sistem_talimati},
-                {"role": "user", "content": soru},
-            ],
-            "temperature": 0.4,
-            "max_tokens": 220,
-        }).encode("utf-8")
+        for groq_model in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
+            try:
+                payload = json.dumps({
+                    "model": groq_model,
+                    "messages": [
+                        {"role": "system", "content": sistem_talimati},
+                        {"role": "user", "content": soru},
+                    ],
+                    "temperature": 0.4,
+                    "max_tokens": 220,
+                }).encode("utf-8")
 
-        req = urllib.request.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
-            data=payload,
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json",
-                "User-Agent": "SentioAssistant/1.0",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
-            if resp.status == 200:
-                veri = json.loads(resp.read().decode("utf-8"))
-                secenekler = veri.get("choices") or []
-                if secenekler:
-                    return temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
+                req = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    data=payload,
+                    headers={
+                        "Authorization": f"Bearer {GROQ_API_KEY}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "SentioAssistant/1.0",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=12.0) as resp:
+                    if resp.status == 200:
+                        veri = json.loads(resp.read().decode("utf-8"))
+                        secenekler = veri.get("choices") or []
+                        if secenekler:
+                            yanit = temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
+                            if yanit:
+                                return yanit
+            except Exception as err:
+                print(f"[{istek_id}][GROQ YEDEK {groq_model}] {err}")
         return ""
 
     try:
@@ -558,10 +558,9 @@ _gemini_istemci = None
 def gemini_istemcisi(yenile: bool = False):
     global _gemini_istemci
     if _gemini_istemci is None or yenile:
-        # 8000 ms (8 sn): Yavas/takilan model 24 sn bekletmeden siradaki modele gecer
         _gemini_istemci = genai.Client(
             api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=8000),
+            http_options=types.HttpOptions(timeout=10000, api_version="v1beta"),
         )
     return _gemini_istemci
 
@@ -633,7 +632,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         son_hata = None
 
         for model_adi in modelleri_sirala():
-            thinking = DUSUNME["cfg"] if ("3.8" in model_adi or "3.6" in model_adi or "3-flash" in model_adi) else None
+            thinking = DUSUNME["cfg"] if ("2.5" in model_adi or "3-flash" in model_adi) else None
             araclar_aktif = True
 
             for deneme in range(2):
@@ -693,27 +692,22 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                     hata_kucuk = hata_str.lower()
                     print(f"[{istek_id}][MODEL DENEME {model_adi} #{deneme + 1}] {type(e).__name__}: {hata_str}")
 
-                    # Sadece API anahtari tamamen gecersizse donguyu durdur
                     if "api_key_invalid" in hata_kucuk or "api key not valid" in hata_kucuk:
                         raise
 
-                    # 404 (model bulunamadi): 30 dk boyunca bu modeli atla, hemen siradakine gec
                     if "404" in hata_kucuk or "not_found" in hata_kucuk or "not found" in hata_kucuk:
                         MODEL_COOLDOWN[model_adi] = time.time() + 1800
                         break
 
-                    # 429 (kota/limit): 60 sn boyunca bu modeli atla, siradakini dene
                     if "429" in hata_kucuk or "resource_exhausted" in hata_kucuk or "quota" in hata_kucuk:
                         MODEL_COOLDOWN[model_adi] = time.time() + 60
                         break
 
-                    # 504 / 503 / zaman asimi: ayni modeli 2. kez bekletme, 3 dk atla ve hemen siradaki modele gec
                     if any(k in hata_kucuk for k in ["504", "503", "deadline", "timed out", "timeout", "unavailable"]):
                         MODEL_COOLDOWN[model_adi] = time.time() + 180
                         client = gemini_istemcisi(yenile=True)
                         break
 
-                    # Diger gecici hatalarda 2. denemede arac/thinking kapali saf modda dene
                     if deneme == 0:
                         if thinking is not None and "thinking" in hata_kucuk:
                             DUSUNME["cfg"] = None
@@ -731,12 +725,12 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
     try:
         t_gem = time.perf_counter()
-        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=22.0)
+        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=25.0)
         durum_state["son_hata"] = ""
         print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} sure={time.perf_counter() - t_gem:.1f}s")
         return sonuc
     except asyncio.TimeoutError:
-        durum_state["son_hata"] = "Gemini zaman aşımı (22 sn)"
+        durum_state["son_hata"] = "Gemini zaman aşımı (25 sn)"
         hareket_ekle("HATA", f"[{istek_id}] Gemini zaman aşımı, Groq yedeğe geçildi")
         yedek_cevap = await _groq_yedek_dene()
         if yedek_cevap:
