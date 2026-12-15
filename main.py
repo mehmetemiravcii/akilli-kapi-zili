@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -30,18 +31,13 @@ ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 THINKING_SEVIYE = os.environ.get("GEMINI_THINKING_LEVEL", "OFF").strip().upper()
 
 EMEKLI_MODELLER = {
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-3-pro-preview",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
     "gemini-1.5-flash",
     "gemini-1.5-pro",
 }
 
-ADAY_MODELLER = []
+ADAY_MODELLER: list[str] = []
 for m in [
     ENV_MODEL,
     "gemini-2.5-flash-lite",
@@ -52,29 +48,15 @@ for m in [
     if m and m not in EMEKLI_MODELLER and m not in ADAY_MODELLER:
         ADAY_MODELLER.append(m)
 
-if not ADAY_MODELLER:
-    ADAY_MODELLER = [
-        "gemini-2.5-flash-lite",
-        "gemini-2.5-flash",
-        "gemini-3.5-flash",
-        "gemini-3-flash-preview",
-    ]
-
-AKTIF_MODEL = ADAY_MODELLER[0]
+AKTIF_MODEL = ADAY_MODELLER[0] if ADAY_MODELLER else "gemini-2.5-flash"
 MODEL_COOLDOWN: dict[str, float] = {}
+_GEMINI_KESIF_ZAMANI = 0.0
 
-
-def modelleri_sirala() -> list[str]:
-    """Calisan modeli one alir, yakin zamanda hata veren modelleri gecici olarak atlar."""
-    simdi = time.time()
-    uygun = [m for m in ADAY_MODELLER if MODEL_COOLDOWN.get(m, 0.0) <= simdi]
-    if not uygun:
-        uygun = list(ADAY_MODELLER)
-    if AKTIF_MODEL in uygun:
-        uygun.remove(AKTIF_MODEL)
-        uygun.insert(0, AKTIF_MODEL)
-    return uygun
-
+GROQ_ADAY_MODELLER: list[str] = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+]
+_GROQ_KESIF_ZAMANI = 0.0
 
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
@@ -181,8 +163,54 @@ def yeni_soru_icin_temizle(istek_id: str):
 
 
 # ==================== SIFIR DISK I/O BELLEK ICI SES MOTORU ====================
+def sabit_hisirti_temizle(samples: np.ndarray) -> np.ndarray:
+    """En sessiz karelerden sabit hisirti spektrumunu olcup tum kayittan dusurur."""
+    n_fft = 512
+    hop = 256
+    if len(samples) < n_fft * 6:
+        return samples
+
+    try:
+        win = np.hanning(n_fft).astype(np.float32)
+        pad_len = (hop - (len(samples) - n_fft) % hop) % hop
+        padded = np.pad(samples, (0, pad_len), mode="constant")
+        n_frames = 1 + (len(padded) - n_fft) // hop
+
+        frames = np.lib.stride_tricks.as_strided(
+            padded,
+            shape=(n_frames, n_fft),
+            strides=(padded.strides[0] * hop, padded.strides[0]),
+        ).copy()
+
+        spec = np.fft.rfft(frames * win, axis=1)
+        mag = np.abs(spec)
+        phase = np.angle(spec)
+
+        # En dusuk enerjili %20 kareyi sabit dip gurultu profili olarak al
+        enerjiler = np.mean(mag * mag, axis=1)
+        k = max(3, int(n_frames * 0.20))
+        sessiz_idx = np.argpartition(enerjiler, k)[:k]
+        gurultu_profili = np.median(mag[sessiz_idx], axis=0)
+
+        temiz_mag = np.maximum(mag - 0.90 * gurultu_profili, 0.12 * mag)
+        temiz_frames = np.fft.irfft(temiz_mag * np.exp(1j * phase), n=n_fft, axis=1).astype(np.float32)
+
+        out = np.zeros(len(padded), dtype=np.float32)
+        wsum = np.zeros(len(padded), dtype=np.float32)
+        for i in range(n_frames):
+            s = i * hop
+            out[s:s + n_fft] += temiz_frames[i] * win
+            wsum[s:s + n_fft] += win * win
+
+        mask = wsum > 1e-6
+        out[mask] /= wsum[mask]
+        return out[:len(samples)]
+    except Exception:
+        return samples
+
+
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """Mikrofon PCM verisinden DC kaymasini, dip ugultuyu ve yuksek frekans PDM hisirtisini temizler."""
+    """Mikrofon PCM verisinden DC kaymasini, dip ugultuyu ve sabit PDM hisirtisini temizler."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
@@ -198,18 +226,21 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
         kernel = np.ones(win, dtype=np.float32) / float(win)
         samples = samples - np.convolve(samples, kernel, mode="same")
 
-    # 3. Yuksek frekans PDM hisirtisini yumusat (insan sesi 300-3500 Hz korunur)
+    # 3. Sabit arka plan hisirtisini spektral olarak azalt
+    samples = sabit_hisirti_temizle(samples)
+
+    # 4. Yuksek frekans PDM hisirtisini yumusat
     if len(samples) > 3:
         samples = np.convolve(samples, np.array([0.2, 0.6, 0.2], dtype=np.float32), mode="same")
 
     peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
 
-    if peak < 180.0 or rms < 30.0:
+    if peak < 150.0 or rms < 25.0:
         return b"", rms
 
-    # 4. Bas ve sondaki bos sessizligi kirp
-    esik = max(140.0, peak * 0.04)
+    # 5. Bas ve sondaki bos sessizligi kirp
+    esik = max(120.0, peak * 0.04)
     aktif = np.where(np.abs(samples) > esik)[0]
     if len(aktif) < sample_rate // 8:
         return b"", rms
@@ -219,10 +250,10 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
     son = min(len(samples), int(aktif[-1]) + pad)
     samples = samples[bas:son]
 
-    # 5. Ses seviyesini normalize et
+    # 6. Ses seviyesini normalize et
     yeni_peak = float(np.max(np.abs(samples)))
-    if yeni_peak > 100.0:
-        kazanc = min(14.0, 26000.0 / yeni_peak)
+    if yeni_peak > 80.0:
+        kazanc = min(16.0, 26000.0 / yeni_peak)
         samples = np.clip(samples * kazanc, -32767.0, 32767.0)
 
     return samples.astype("<i2").tobytes(), rms
@@ -352,7 +383,7 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "") -> byt
         return b""
 
 
-# ==================== GROQ WHISPER + AKILLI ARAMA FILTRESI ====================
+# ==================== GROQ WHISPER + DINAMIK GROQ LLM ====================
 WHISPER_HAYALETLER = (
     "altyazı",
     "izlediğiniz için teşekkür",
@@ -439,63 +470,124 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
     return "", False
 
 
-GROQ_LLM_MODELLERI = (
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-)
+def groq_modellerini_guncelle(zorla: bool = False) -> list[str]:
+    """Groq API'den hesapta aktif olan sohbet modellerini otomatik ceker."""
+    global GROQ_ADAY_MODELLER, _GROQ_KESIF_ZAMANI
+    simdi = time.time()
+    if not GROQ_API_KEY:
+        return GROQ_ADAY_MODELLER
+    if not zorla and _GROQ_KESIF_ZAMANI > 0 and (simdi - _GROQ_KESIF_ZAMANI) < 600:
+        return GROQ_ADAY_MODELLER
+
+    try:
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/models",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "User-Agent": "SentioAssistant/1.0",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            if resp.status == 200:
+                veri = json.loads(resp.read().decode("utf-8"))
+                yasak = (
+                    "whisper", "tts", "guard", "safeguard", "prompt-guard",
+                    "playai", "orpheus", "compound", "embed", "vision",
+                )
+                bulunan = []
+                for item in veri.get("data", []):
+                    mid = str(item.get("id", "")).strip()
+                    if not mid or not item.get("active", True):
+                        continue
+                    if any(y in mid.lower() for y in yasak):
+                        continue
+                    bulunan.append(mid)
+
+                def oncelik(isim: str) -> tuple[int, str]:
+                    l = isim.lower()
+                    if "llama-3.3-70b" in l:
+                        return (0, isim)
+                    if "llama-3.1-8b" in l:
+                        return (1, isim)
+                    if "llama-3" in l or "llama-4" in l:
+                        return (2, isim)
+                    if "qwen" in l or "gpt-oss" in l or "gemma" in l:
+                        return (3, isim)
+                    return (4, isim)
+
+                bulunan.sort(key=oncelik)
+                if bulunan:
+                    GROQ_ADAY_MODELLER = bulunan[:6]
+                    _GROQ_KESIF_ZAMANI = simdi
+                    print(f"[GROQ KESIF] Aktif modeller: {GROQ_ADAY_MODELLER}")
+    except Exception as e:
+        print(f"[GROQ KESIF HATA] {e}")
+
+    return GROQ_ADAY_MODELLER
 
 
 async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = "") -> tuple[str, str]:
-    """(yanit, son_hata) dondurur."""
     if not GROQ_API_KEY or not soru:
         return "", "GROQ_API_KEY yok"
 
     def _chat() -> tuple[str, str]:
-        son_err = ""
-        for groq_model in GROQ_LLM_MODELLERI:
-            try:
-                payload = json.dumps({
-                    "model": groq_model,
-                    "messages": [
-                        {"role": "system", "content": sistem_talimati},
-                        {"role": "user", "content": soru},
-                    ],
-                    "temperature": 0.3,
-                    "max_tokens": 220,
-                }).encode("utf-8")
+        modeller = groq_modellerini_guncelle(zorla=False)
+        hatalar = []
 
-                req = urllib.request.Request(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    data=payload,
-                    headers={
-                        "Authorization": f"Bearer {GROQ_API_KEY}",
-                        "Content-Type": "application/json",
-                        "User-Agent": "SentioAssistant/1.0",
-                    },
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=14.0) as resp:
-                    if resp.status == 200:
-                        veri = json.loads(resp.read().decode("utf-8"))
-                        secenekler = veri.get("choices") or []
-                        if secenekler:
-                            yanit = temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
-                            if yanit:
-                                print(f"[{istek_id}][GROQ YEDEK] model={groq_model} OK")
-                                return yanit, ""
-            except urllib.error.HTTPError as http_err:
-                detay = ""
+        for deneme_turu in range(2):
+            for groq_model in modeller:
                 try:
-                    detay = http_err.read().decode("utf-8", errors="ignore")[:160]
-                except Exception:
-                    pass
-                son_err = f"{groq_model}: HTTP {http_err.code} {detay}"
-                print(f"[{istek_id}][GROQ YEDEK] {son_err}")
-            except Exception as err:
-                son_err = f"{groq_model}: {type(err).__name__}: {err}"
-                print(f"[{istek_id}][GROQ YEDEK] {son_err}")
-        return "", son_err
+                    payload = json.dumps({
+                        "model": groq_model,
+                        "messages": [
+                            {"role": "system", "content": sistem_talimati},
+                            {"role": "user", "content": soru},
+                        ],
+                        "temperature": 0.3,
+                        "max_tokens": 220,
+                    }).encode("utf-8")
+
+                    req = urllib.request.Request(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        data=payload,
+                        headers={
+                            "Authorization": f"Bearer {GROQ_API_KEY}",
+                            "Content-Type": "application/json",
+                            "User-Agent": "SentioAssistant/1.0",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=14.0) as resp:
+                        if resp.status == 200:
+                            veri = json.loads(resp.read().decode("utf-8"))
+                            secenekler = veri.get("choices") or []
+                            if secenekler:
+                                yanit = temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
+                                if yanit:
+                                    print(f"[{istek_id}][GROQ YEDEK] model={groq_model} OK")
+                                    return yanit, ""
+                except urllib.error.HTTPError as http_err:
+                    detay = ""
+                    try:
+                        detay = http_err.read().decode("utf-8", errors="ignore")[:100]
+                    except Exception:
+                        pass
+                    h = f"{groq_model}: HTTP {http_err.code} {detay}"
+                    hatalar.append(h)
+                    print(f"[{istek_id}][GROQ YEDEK] {h}")
+                except Exception as err:
+                    h = f"{groq_model}: {type(err).__name__}: {str(err)[:80]}"
+                    hatalar.append(h)
+                    print(f"[{istek_id}][GROQ YEDEK] {h}")
+
+            if deneme_turu == 0:
+                yeni = groq_modellerini_guncelle(zorla=True)
+                if yeni == modeller:
+                    break
+                modeller = yeni
+
+        return "", " | ".join(hatalar)[:260]
 
     try:
         return await asyncio.to_thread(_chat)
@@ -638,13 +730,84 @@ def gemini_istemcisi(yenile: bool = False):
     if _gemini_istemci is None or yenile:
         _gemini_istemci = genai.Client(
             api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=20000),
+            http_options=types.HttpOptions(timeout=20000, api_version="v1beta"),
         )
     return _gemini_istemci
 
 
+def gemini_modellerini_kesfet(client, zorla: bool = False) -> list[str]:
+    """API anahtarinin erisebildigi aktif generateContent Gemini modellerini otomatik kesfeder."""
+    global ADAY_MODELLER, AKTIF_MODEL, _GEMINI_KESIF_ZAMANI
+    simdi = time.time()
+    if not zorla and _GEMINI_KESIF_ZAMANI > 0 and (simdi - _GEMINI_KESIF_ZAMANI) < 600:
+        return ADAY_MODELLER
+
+    try:
+        yasak = (
+            "embedding", "aqa", "imagen", "veo", "tts", "image",
+            "audio", "robotics", "computer-use", "deep-research", "live", "learnlm",
+        )
+        bulunan = []
+        for m in client.models.list():
+            ad = getattr(m, "name", "") or ""
+            if ad.startswith("models/"):
+                ad = ad[len("models/"):]
+            if not ad or ad in EMEKLI_MODELLER:
+                continue
+            actions = (
+                getattr(m, "supported_actions", None)
+                or getattr(m, "supported_generation_methods", None)
+                or []
+            )
+            if actions and not any("generateContent" in str(a) for a in actions):
+                continue
+            l = ad.lower()
+            if "gemini" not in l or any(y in l for y in yasak):
+                continue
+            bulunan.append(ad)
+
+        def oncelik(isim: str) -> tuple[int, str]:
+            l = isim.lower()
+            if "flash-lite" in l and "preview" not in l:
+                return (0, isim)
+            if "flash" in l and "preview" not in l:
+                return (1, isim)
+            if "flash-lite" in l:
+                return (2, isim)
+            if "flash" in l:
+                return (3, isim)
+            return (4, isim)
+
+        bulunan.sort(key=oncelik)
+        if bulunan:
+            yeni_liste = []
+            if ENV_MODEL and ENV_MODEL in bulunan:
+                yeni_liste.append(ENV_MODEL)
+            for item in bulunan:
+                if item not in yeni_liste:
+                    yeni_liste.append(item)
+            ADAY_MODELLER = yeni_liste[:6]
+            AKTIF_MODEL = ADAY_MODELLER[0]
+            _GEMINI_KESIF_ZAMANI = simdi
+            print(f"[GEMINI KESIF] Aktif modeller: {ADAY_MODELLER}")
+    except Exception as e:
+        print(f"[GEMINI KESIF HATA] {e}")
+
+    return ADAY_MODELLER
+
+
+def modelleri_sirala() -> list[str]:
+    simdi = time.time()
+    uygun = [m for m in ADAY_MODELLER if MODEL_COOLDOWN.get(m, 0.0) <= simdi]
+    if not uygun:
+        uygun = list(ADAY_MODELLER)
+    if AKTIF_MODEL in uygun:
+        uygun.remove(AKTIF_MODEL)
+        uygun.insert(0, AKTIF_MODEL)
+    return uygun
+
+
 def _model_icin_dusunme(model_adi: str):
-    """2.5 modellerinde dusunmeyi acikca kapatarak 504 zaman asimini onler."""
     if THINKING_SEVIYE in ("", "OFF", "NONE", "KAPALI"):
         if "2.5" in model_adi:
             try:
@@ -713,7 +876,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
             if yanit:
                 return yanit
             if err:
-                hareket_ekle("HATA", f"[{istek_id}][GROQ] {err[:160]}")
+                hareket_ekle("HATA", f"[{istek_id}][GROQ] {err[:180]}")
         return ""
 
     if not GEMINI_API_KEY:
@@ -723,97 +886,103 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
     def _istek_gonder() -> tuple[str, str, str]:
         global AKTIF_MODEL
         client = gemini_istemcisi()
-        son_hata = None
+        gemini_modellerini_kesfet(client, zorla=False)
+        hatalar_ozet: list[str] = []
 
-        for model_adi in modelleri_sirala():
-            thinking = _model_icin_dusunme(model_adi)
-            araclar_aktif = True
+        for tur in range(2):
+            for model_adi in modelleri_sirala():
+                thinking = _model_icin_dusunme(model_adi)
+                araclar_aktif = True
 
-            for deneme in range(2):
-                try:
-                    if transkript:
-                        istek_metni = transkript
-                        araclar = None
+                for deneme in range(2):
+                    try:
+                        if transkript:
+                            istek_metni = transkript
+                            araclar = None
 
-                        if web_baglam:
-                            istek_metni = (
-                                f"Soru: {transkript}\n\n"
-                                f"Güncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}\n\n"
-                                "Yukarıdaki güncel verilere dayanarak soruyu doğrudan ve doğru şekilde yanıtla."
-                            )
-                        elif guncel_soru and araclar_aktif:
-                            araclar = [types.Tool(google_search=types.GoogleSearch())]
+                            if web_baglam:
+                                istek_metni = (
+                                    f"Soru: {transkript}\n\n"
+                                    f"Güncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}\n\n"
+                                    "Yukarıdaki güncel verilere dayanarak soruyu doğrudan ve doğru şekilde yanıtla."
+                                )
+                            elif guncel_soru and araclar_aktif:
+                                araclar = [types.Tool(google_search=types.GoogleSearch())]
 
-                        cfg = types.GenerateContentConfig(
-                            system_instruction=sohbet_talimati,
-                            tools=araclar,
-                            thinking_config=thinking,
-                        )
-                        yanit = client.models.generate_content(
-                            model=model_adi,
-                            contents=istek_metni,
-                            config=cfg,
-                        )
-                        AKTIF_MODEL = model_adi
-                        cevap = temiz_ses_metni(yanit.text or "")
-                        if cevap:
-                            return transkript, cevap, "YOK"
-                    else:
-                        icerik = [
-                            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                            "Ses kaydındaki Türkçe soruyu veya komutu doğru anlayıp yanıtla.",
-                        ]
-                        yanit = client.models.generate_content(
-                            model=model_adi,
-                            contents=icerik,
-                            config=types.GenerateContentConfig(
-                                system_instruction=ses_yedek_talimati,
-                                response_mime_type="application/json",
-                                response_schema=SentioKomutYaniti,
+                            cfg = types.GenerateContentConfig(
+                                system_instruction=sohbet_talimati,
+                                tools=araclar,
                                 thinking_config=thinking,
-                            ),
-                        )
-                        AKTIF_MODEL = model_adi
-                        veri = json.loads((yanit.text or "").strip())
-                        soru = temiz_ses_metni(str(veri.get("soru", "")))
-                        cevap = temiz_ses_metni(str(veri.get("cevap", ""))) or ANLASILMADI_MESAJI
-                        komut = str(veri.get("komut", "YOK")).strip().upper()
-                        return soru, cevap, komut
-                    break
-                except Exception as e:
-                    son_hata = e
-                    hata_str = str(e)
-                    hata_kucuk = hata_str.lower()
-                    print(f"[{istek_id}][MODEL DENEME {model_adi} #{deneme + 1}] {type(e).__name__}: {hata_str}")
-
-                    if "api_key_invalid" in hata_kucuk or "api key not valid" in hata_kucuk:
-                        raise
-
-                    if "404" in hata_kucuk or "not_found" in hata_kucuk or "not found" in hata_kucuk:
-                        MODEL_COOLDOWN[model_adi] = time.time() + 1800
+                            )
+                            yanit = client.models.generate_content(
+                                model=model_adi,
+                                contents=istek_metni,
+                                config=cfg,
+                            )
+                            AKTIF_MODEL = model_adi
+                            cevap = temiz_ses_metni(yanit.text or "")
+                            if cevap:
+                                return transkript, cevap, "YOK"
+                        else:
+                            icerik = [
+                                types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                                "Ses kaydındaki Türkçe soruyu veya komutu doğru anlayıp yanıtla.",
+                            ]
+                            yanit = client.models.generate_content(
+                                model=model_adi,
+                                contents=icerik,
+                                config=types.GenerateContentConfig(
+                                    system_instruction=ses_yedek_talimati,
+                                    response_mime_type="application/json",
+                                    response_schema=SentioKomutYaniti,
+                                    thinking_config=thinking,
+                                ),
+                            )
+                            AKTIF_MODEL = model_adi
+                            veri = json.loads((yanit.text or "").strip())
+                            soru = temiz_ses_metni(str(veri.get("soru", "")))
+                            cevap = temiz_ses_metni(str(veri.get("cevap", ""))) or ANLASILMADI_MESAJI
+                            komut = str(veri.get("komut", "YOK")).strip().upper()
+                            return soru, cevap, komut
                         break
+                    except Exception as e:
+                        hata_str = str(e)
+                        hata_kucuk = hata_str.lower()
+                        hatalar_ozet.append(f"{model_adi}:{type(e).__name__}:{hata_str[:75]}")
+                        print(f"[{istek_id}][MODEL {model_adi} #{deneme + 1}] {type(e).__name__}: {hata_str}")
 
-                    if "429" in hata_kucuk or "resource_exhausted" in hata_kucuk or "quota" in hata_kucuk:
-                        MODEL_COOLDOWN[model_adi] = time.time() + 60
-                        break
+                        if "api_key_invalid" in hata_kucuk or "api key not valid" in hata_kucuk:
+                            raise
 
-                    if any(k in hata_kucuk for k in ["504", "503", "deadline", "timed out", "timeout", "unavailable"]):
-                        MODEL_COOLDOWN[model_adi] = time.time() + 120
-                        client = gemini_istemcisi(yenile=True)
-                        break
+                        if "404" in hata_kucuk or "not_found" in hata_kucuk or "not found" in hata_kucuk:
+                            MODEL_COOLDOWN[model_adi] = time.time() + 1800
+                            break
 
-                    if deneme == 0:
-                        thinking = None
-                        araclar_aktif = False
-                        if any(k in hata_kucuk for k in ["connect", "ssl", "protocol", "disconnected", "reset", "eof", "broken pipe"]):
+                        if "429" in hata_kucuk or "resource_exhausted" in hata_kucuk or "quota" in hata_kucuk:
+                            MODEL_COOLDOWN[model_adi] = time.time() + 60
+                            break
+
+                        if any(k in hata_kucuk for k in ["504", "503", "deadline", "timed out", "timeout", "unavailable"]):
+                            MODEL_COOLDOWN[model_adi] = time.time() + 120
                             client = gemini_istemcisi(yenile=True)
-                        continue
+                            break
 
+                        if deneme == 0:
+                            thinking = None
+                            araclar_aktif = False
+                            if any(k in hata_kucuk for k in ["connect", "ssl", "protocol", "disconnected", "reset", "eof", "broken pipe"]):
+                                client = gemini_istemcisi(yenile=True)
+                            continue
+                        break
+
+            # Ilk turda hepsi basarisiz olduysa aktif model listesini tazele ve 1 kez daha dene
+            if tur == 0:
+                eski = list(ADAY_MODELLER)
+                yeni = gemini_modellerini_kesfet(client, zorla=True)
+                if yeni == eski:
                     break
 
-        if son_hata:
-            raise son_hata
-        return transkript, (SUNUCU_GECIKTI_MESAJI if transkript else ANLASILMADI_MESAJI), "YOK"
+        raise RuntimeError(" | ".join(hatalar_ozet[-4:]) or "Gemini yanit vermedi")
 
     try:
         t_gem = time.perf_counter()
@@ -830,9 +999,9 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         return transkript, (SUNUCU_GECIKTI_MESAJI if transkript else ANLASILMADI_MESAJI), "YOK"
     except Exception as e:
         hata_metni = f"{type(e).__name__}: {e}"
-        durum_state["son_hata"] = hata_metni[:220]
+        durum_state["son_hata"] = hata_metni[:240]
         print(f"[{istek_id}][GEMINI HATA] {hata_metni}")
-        hareket_ekle("HATA", f"[{istek_id}] {hata_metni[:180]}")
+        hareket_ekle("HATA", f"[{istek_id}][GEMINI] {hata_metni[:180]}")
 
         yedek_cevap = await _groq_yedek_dene()
         if yedek_cevap:
@@ -850,8 +1019,9 @@ async def ai_test():
         if not GEMINI_API_KEY:
             return {"ok": False, "hata": "GEMINI_API_KEY tanımlı değil"}
         client = gemini_istemcisi(yenile=True)
+        modeller = gemini_modellerini_kesfet(client, zorla=True)
         hatalar = {}
-        for m in ADAY_MODELLER:
+        for m in modeller:
             try:
                 t0 = time.perf_counter()
                 r = client.models.generate_content(
@@ -864,19 +1034,26 @@ async def ai_test():
                     "model": m,
                     "sure_sn": round(time.perf_counter() - t0, 2),
                     "cevap": (r.text or "").strip(),
+                    "kesfedilen_modeller": modeller,
                     "denenen_hatalar": hatalar,
                 }
             except Exception as e:
-                hatalar[m] = f"{type(e).__name__}: {str(e)[:180]}"
-        return {"ok": False, "hatalar": hatalar}
+                hatalar[m] = f"{type(e).__name__}: {str(e)[:160]}"
+        return {"ok": False, "kesfedilen_modeller": modeller, "hatalar": hatalar}
 
     gem_sonuc = await asyncio.to_thread(_gemini_test)
+    groq_modeller = await asyncio.to_thread(groq_modellerini_guncelle, True)
     groq_cevap, groq_hata = await groq_metin_yanitla(
         "Sadece 'Groq hazır' yaz.",
         "Kısa Türkçe yanıt ver.",
         istek_id="test",
     )
-    groq_sonuc = {"ok": bool(groq_cevap), "cevap": groq_cevap, "hata": groq_hata}
+    groq_sonuc = {
+        "ok": bool(groq_cevap),
+        "cevap": groq_cevap,
+        "kesfedilen_modeller": groq_modeller,
+        "hata": groq_hata,
+    }
 
     genel_ok = bool(gem_sonuc.get("ok") or groq_sonuc.get("ok"))
     return JSONResponse(
