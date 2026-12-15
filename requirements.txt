@@ -5,4 +5,4 @@ edge-tts>=7.0.2
 gTTS
 av
 numpy
-google-genai
+google-genai>=1.0.0
