@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 import av
 import edge_tts
+import numpy as np
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from google import genai
@@ -31,10 +32,11 @@ THINKING_SEVIYE = os.environ.get("GEMINI_THINKING_LEVEL", "OFF").strip().upper()
 EMEKLI_MODELLER = {
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-3.1-flash-lite-preview",
     "gemini-3-pro-preview",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
     "gemini-1.5-flash",
     "gemini-1.5-pro",
 }
@@ -44,9 +46,8 @@ for m in [
     ENV_MODEL,
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
+    "gemini-3.5-flash",
     "gemini-3-flash-preview",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
 ]:
     if m and m not in EMEKLI_MODELLER and m not in ADAY_MODELLER:
         ADAY_MODELLER.append(m)
@@ -55,8 +56,8 @@ if not ADAY_MODELLER:
     ADAY_MODELLER = [
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
+        "gemini-3.5-flash",
         "gemini-3-flash-preview",
-        "gemini-2.0-flash",
     ]
 
 AKTIF_MODEL = ADAY_MODELLER[0]
@@ -79,6 +80,7 @@ TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
 VARSAYILAN_MAX_PCM = 576000
 KARAKTER_PER_SANIYE = 20
+ANLASILMADI_MESAJI = "Seni tam anlayamadım, tekrar sorar mısın?"
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -178,6 +180,51 @@ def yeni_soru_icin_temizle(istek_id: str):
 
 
 # ==================== SIFIR DISK I/O BELLEK ICI SES MOTORU ====================
+def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
+    """Mikrofondan gelen ham PCM sesini temizler: DC offset, dip ugultu filtresi, sessizlik kirpma ve normalizasyon."""
+    n = len(pcm_bytes) & ~1
+    if n < 1600:
+        return b"", 0.0
+
+    samples = np.frombuffer(pcm_bytes[:n], dtype="<i2").astype(np.float32)
+
+    # 1. DC kaymasini sifirla
+    samples -= float(np.mean(samples))
+
+    # 2. Dusuk frekansli ugultu/patlamalari bastir (lineer fazli yuksek geciren filtre)
+    win = max(16, sample_rate // 100)
+    if len(samples) > win:
+        kernel = np.ones(win, dtype=np.float32) / float(win)
+        low_freq = np.convolve(samples, kernel, mode="same")
+        samples = samples - low_freq
+
+    peak = float(np.max(np.abs(samples)))
+    rms = float(np.sqrt(np.mean(samples * samples)))
+
+    # Sadece ortam gurultusu veya sessizlik varsa STT'ye gondermeden yakala
+    if peak < 180.0 or rms < 35.0:
+        return b"", rms
+
+    # 3. Bas ve sondaki bos sessizligi kirp (Whisper halucinasyonunu azaltir)
+    esik = max(150.0, peak * 0.04)
+    aktif = np.where(np.abs(samples) > esik)[0]
+    if len(aktif) < sample_rate // 8:
+        return b"", rms
+
+    pad = int(sample_rate * 0.18)
+    bas = max(0, int(aktif[0]) - pad)
+    son = min(len(samples), int(aktif[-1]) + pad)
+    samples = samples[bas:son]
+
+    # 4. Hedef ses seviyesine normalize et
+    yeni_peak = float(np.max(np.abs(samples)))
+    if yeni_peak > 100.0:
+        kazanc = min(12.0, 26000.0 / yeni_peak)
+        samples = np.clip(samples * kazanc, -32767.0, 32767.0)
+
+    return samples.astype("<i2").tobytes(), rms
+
+
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -311,6 +358,8 @@ WHISPER_HAYALETLER = (
     "beğenmeyi unutmayın",
     "müzik",
     "alkış",
+    "teşekkür ederim.",
+    "merhaba sentio.",
 )
 
 
@@ -318,18 +367,22 @@ def transkript_gecerli_mi(metin: str) -> bool:
     if not metin:
         return False
     t = metin.strip().lower()
-    if len(t) < 2:
+    harfler = re.sub(r"[^a-zçğıöşü0-9]", "", t)
+    if len(harfler) < 2:
         return False
     if any(h in t for h in WHISPER_HAYALETLER) and len(t) < 42:
         return False
     return True
 
 
-async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
+async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]:
+    """(transkript, stt_basarili) doner. stt_basarili=True ve transkript='' ise ses anlasilamadi demektir."""
     if not GROQ_API_KEY:
-        return ""
+        return "", False
 
-    def _transcribe() -> str:
+    stt_modelleri = ("whisper-large-v3", "whisper-large-v3-turbo")
+
+    def _transcribe(model_adi: str) -> str:
         boundary = f"----SentioBoundary{uuid.uuid4().hex}"
         crlf = b"\r\n"
         body = bytearray()
@@ -340,10 +393,14 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
         body.extend(wav_bytes + crlf)
 
         for k, v in [
-            ("model", "whisper-large-v3-turbo"),
+            ("model", model_adi),
             ("language", "tr"),
             ("temperature", "0"),
-            ("prompt", "Sentio akıllı kapı zili ve ev asistanı. Türkçe sorular ve komutlar."),
+            (
+                "prompt",
+                "Sentio akıllı ev asistanı. Gaziantep, Hatay, İstanbul, Ankara hava durumu nasıl? "
+                "Bugün veya yarın hava kaç derece? Saat kaç? Kapıya bak, fotoğraf çek, zili çal.",
+            ),
             ("response_format", "json"),
         ]:
             body.extend(f"--{boundary}".encode("utf-8") + crlf)
@@ -362,21 +419,22 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
+        with urllib.request.urlopen(req, timeout=18.0) as resp:
             if resp.status == 200:
                 veri = json.loads(resp.read().decode("utf-8"))
                 metin = str(veri.get("text", "")).strip()
                 return metin if transkript_gecerli_mi(metin) else ""
-        return ""
+        raise RuntimeError(f"Groq STT HTTP {resp.status}")
 
-    for deneme in range(2):
+    for model_adi in stt_modelleri:
         try:
-            return await asyncio.to_thread(_transcribe)
+            metin = await asyncio.to_thread(_transcribe, model_adi)
+            return metin, True
         except Exception as e:
-            print(f"[{istek_id}][GROQ STT HATA #{deneme + 1}] {e}")
-            if deneme == 0:
-                await asyncio.sleep(0.4)
-    return ""
+            print(f"[{istek_id}][GROQ STT {model_adi} HATA] {e}")
+            await asyncio.sleep(0.3)
+
+    return "", False
 
 
 async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = "") -> str:
@@ -392,7 +450,7 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
                         {"role": "system", "content": sistem_talimati},
                         {"role": "user", "content": soru},
                     ],
-                    "temperature": 0.4,
+                    "temperature": 0.3,
                     "max_tokens": 220,
                 }).encode("utf-8")
 
@@ -406,13 +464,14 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=12.0) as resp:
+                with urllib.request.urlopen(req, timeout=14.0) as resp:
                     if resp.status == 200:
                         veri = json.loads(resp.read().decode("utf-8"))
                         secenekler = veri.get("choices") or []
                         if secenekler:
                             yanit = temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
                             if yanit:
+                                print(f"[{istek_id}][GROQ YEDEK] model={groq_model} OK")
                                 return yanit
             except Exception as err:
                 print(f"[{istek_id}][GROQ YEDEK {groq_model}] {err}")
@@ -560,7 +619,7 @@ def gemini_istemcisi(yenile: bool = False):
     if _gemini_istemci is None or yenile:
         _gemini_istemci = genai.Client(
             api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=10000, api_version="v1beta"),
+            http_options=types.HttpOptions(timeout=15000, api_version="v1beta"),
         )
     return _gemini_istemci
 
@@ -581,12 +640,16 @@ DUSUNME = {"cfg": _dusunme_ayari()}
 async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[str, str, str]:
     global AKTIF_MODEL
 
-    if not GEMINI_API_KEY:
-        return "", "Render ayarlarında GEMINI_API_KEY tanımlı değil.", "YOK"
+    if not GEMINI_API_KEY and not GROQ_API_KEY:
+        return "", "Render ayarlarında API anahtarı tanımlı değil.", "YOK"
 
     t_stt = time.perf_counter()
-    transkript = await groq_ses_coz(wav_bytes, istek_id=istek_id)
-    print(f"[{istek_id}][STT] transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
+    transkript, stt_ok = await groq_ses_coz(wav_bytes, istek_id=istek_id)
+    print(f"[{istek_id}][STT] ok={stt_ok} transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
+
+    # Groq STT sorunsuz calisti ama anlamli konusma bulamadiysa uydurma cevap verme
+    if stt_ok and not transkript:
+        return "", ANLASILMADI_MESAJI, "YOK"
 
     if transkript:
         komut_sonuc = hizli_komut_bul(transkript)
@@ -603,15 +666,18 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
     sohbet_talimati = (
         f"Sen Sentio adında akıllı kapı zili ve ev asistanı robotsun. Şu anki tarih ve saat: {tr_tarih_uzun()}. "
-        "Sorulan soruya doğrudan, doğru, net ve eksiksiz Türkçe yanıt ver. "
-        "Tüm kelimelerde ç, ğ, ı, İ, ö, ş, ü harflerini doğru kullan; kesinlikle İngilizce karakterlere çevirme. "
+        "Kullanıcı metni ses tanıma üzerinden geldiği için ufak harf veya telaffuz hataları içerebilir "
+        "(örneğin 'Gazi antıkta' ifadesi 'Gaziantep'te' demektir). Bağlamdan niyet anlaşılıyorsa sessizce düzeltip yanıtla. "
+        "Eğer cümle tamamen anlamsızsa veya ne sorulduğu kesinlikle anlaşılmıyorsa uydurma bilgi ya da alakasız şehir verme; "
+        f"sadece '{ANLASILMADI_MESAJI}' yaz. "
+        "Tüm kelimelerde ç, ğ, ı, İ, ö, ş, ü harflerini doğru kullan. "
         "Yanıtın sesli okunduğunda en fazla 15 saniye sürsün (en fazla 40 kelime). "
-        "Sesli okunacağı için markdown, yıldız, madde işareti, parantez içi kaynak veya emoji kullanma."
+        "Markdown, yıldız, madde işareti, parantez içi kaynak veya emoji kullanma."
     )
 
     ses_yedek_talimati = (
         f"{sohbet_talimati} "
-        "soru alanına kullanıcının ses kaydında söylediği cümleyi Türkçe olarak yaz. "
+        "soru alanına kullanıcının ses kaydında söylediği cümleyi Türkçe olarak yaz; ses anlaşılmıyorsa soru alanını boş bırak. "
         "komut alanına sadece şu değerlerden birini yaz: "
         "FOTO_CEK, MOD_UYKU, MOD_MUTLU, MOD_NORMAL, ZIL_CAL, ACIL_DURUM, SIFIRLA veya YOK."
     )
@@ -626,13 +692,17 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
             return await groq_metin_yanitla(yedek_istek, sohbet_talimati, istek_id=istek_id)
         return ""
 
+    if not GEMINI_API_KEY:
+        yedek = await _groq_yedek_dene()
+        return transkript, (yedek or ANLASILMADI_MESAJI), "YOK"
+
     def _istek_gonder() -> tuple[str, str, str]:
         global AKTIF_MODEL
         client = gemini_istemcisi()
         son_hata = None
 
         for model_adi in modelleri_sirala():
-            thinking = DUSUNME["cfg"] if ("2.5" in model_adi or "3-flash" in model_adi) else None
+            thinking = DUSUNME["cfg"] if ("2.5" in model_adi or "3" in model_adi) else None
             araclar_aktif = True
 
             for deneme in range(2):
@@ -681,8 +751,8 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                         )
                         AKTIF_MODEL = model_adi
                         veri = json.loads((yanit.text or "").strip())
-                        soru = temiz_ses_metni(str(veri.get("soru", ""))) or "Sesli soru"
-                        cevap = temiz_ses_metni(str(veri.get("cevap", ""))) or "Anlaşıldı."
+                        soru = temiz_ses_metni(str(veri.get("soru", "")))
+                        cevap = temiz_ses_metni(str(veri.get("cevap", ""))) or ANLASILMADI_MESAJI
                         komut = str(veri.get("komut", "YOK")).strip().upper()
                         return soru, cevap, komut
                     break
@@ -721,21 +791,21 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
         if son_hata:
             raise son_hata
-        return transkript, "Sesini tam anlayamadım, tekrar söyler misin?", "YOK"
+        return transkript, ANLASILMADI_MESAJI, "YOK"
 
     try:
         t_gem = time.perf_counter()
-        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=25.0)
+        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=28.0)
         durum_state["son_hata"] = ""
         print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} sure={time.perf_counter() - t_gem:.1f}s")
         return sonuc
     except asyncio.TimeoutError:
-        durum_state["son_hata"] = "Gemini zaman aşımı (25 sn)"
+        durum_state["son_hata"] = "Gemini zaman aşımı (28 sn)"
         hareket_ekle("HATA", f"[{istek_id}] Gemini zaman aşımı, Groq yedeğe geçildi")
         yedek_cevap = await _groq_yedek_dene()
         if yedek_cevap:
             return transkript, yedek_cevap, "YOK"
-        return transkript, "Sunucu şu an çok yoğun görünüyor, biraz sonra tekrar sorar mısın?", "YOK"
+        return transkript, ANLASILMADI_MESAJI, "YOK"
     except Exception as e:
         hata_metni = f"{type(e).__name__}: {e}"
         durum_state["son_hata"] = hata_metni[:220]
@@ -748,9 +818,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
         if "API_KEY_INVALID" in hata_metni or "API key not valid" in hata_metni:
             return transkript, "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
-        if "429" in hata_metni or "RESOURCE_EXHAUSTED" in hata_metni or "quota" in hata_metni.lower():
-            return transkript, "Gemini kullanım kotası doldu, biraz sonra tekrar dene.", "YOK"
-        return transkript, "Bağlantıda anlık bir aksaklık oldu, tekrar sorar mısın?", "YOK"
+        return transkript, ANLASILMADI_MESAJI, "YOK"
 
 
 # ==================== DIAGNOSTIK TEST UC NOKTASI ====================
@@ -777,7 +845,7 @@ async def ai_test():
     return JSONResponse(sonuc, status_code=200 if sonuc.get("ok") else 502)
 
 
-# ==================== ESP32-S3 UC NOKTALARI ====================
+# ==================== ESP32 UC NOKTALARI ====================
 @app.api_route("/saglik", methods=["GET", "HEAD"])
 async def saglik():
     return {"ok": True, "saat": tr_saat()}
@@ -863,21 +931,46 @@ async def acil_durum_bildir():
 
 
 @app.post("/sesli-sor")
-async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
+async def sesli_sor(
+    request: Request,
+    x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM),
+    x_sample_rate: int = Header(default=16000),
+):
     t_bas = time.perf_counter()
     istek_id = uuid.uuid4().hex[:8]
     ham_pcm = await request.body()
-    print(f"[{istek_id}][/sesli-sor] gelen_pcm_bayt={len(ham_pcm)}")
+    sr = x_sample_rate if 8000 <= x_sample_rate <= 48000 else 16000
+    print(f"[{istek_id}][/sesli-sor] gelen_pcm_bayt={len(ham_pcm)} sr={sr}")
 
     if len(ham_pcm) < 1600:
+        cevap = "Ses çok kısa, tuşa basılı tutup tekrar konuş."
+        yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm, istek_id=istek_id)
+        if yanit_pcm:
+            return Response(
+                content=yanit_pcm,
+                media_type="application/octet-stream",
+                headers={
+                    "x-sample-rate": str(TTS_SAMPLE_RATE),
+                    "X-Request-Id": istek_id,
+                    "X-Reply-Text": header_metin_kodla(cevap),
+                    "Content-Length": str(len(yanit_pcm)),
+                },
+            )
         return JSONResponse(
-            {"request_id": istek_id, "metin": "Ses çok kısa, tuşa basılı tutup tekrar konuş."},
+            {"request_id": istek_id, "metin": cevap},
             headers={"X-Request-Id": istek_id},
         )
 
     yeni_soru_icin_temizle(istek_id)
-    wav_veri = pcm_to_wav(ham_pcm, 16000)
-    soru, cevap, komut = await gemini_sesli_yanitla(wav_veri, istek_id=istek_id)
+
+    temiz_pcm, rms = await asyncio.to_thread(pcm_on_isle, ham_pcm, sr)
+    print(f"[{istek_id}][AUDIO-DSP] temiz_bayt={len(temiz_pcm)} rms={rms:.1f}")
+
+    if not temiz_pcm:
+        soru, cevap, komut = "", ANLASILMADI_MESAJI, "YOK"
+    else:
+        wav_veri = pcm_to_wav(temiz_pcm, sr)
+        soru, cevap, komut = await gemini_sesli_yanitla(wav_veri, istek_id=istek_id)
 
     cevap = cevabi_sigdir(cevap, x_max_pcm)
 
