@@ -44,8 +44,8 @@ EMEKLI_MODELLER = {
 ADAY_MODELLER = []
 for m in [
     ENV_MODEL,
-    "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
     "gemini-3.5-flash",
     "gemini-3-flash-preview",
 ]:
@@ -54,8 +54,8 @@ for m in [
 
 if not ADAY_MODELLER:
     ADAY_MODELLER = [
-        "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
         "gemini-3.5-flash",
         "gemini-3-flash-preview",
     ]
@@ -81,6 +81,7 @@ TTS_SAMPLE_RATE = 16000
 VARSAYILAN_MAX_PCM = 576000
 KARAKTER_PER_SANIYE = 20
 ANLASILMADI_MESAJI = "Seni tam anlayamadım, tekrar sorar mısın?"
+SUNUCU_GECIKTI_MESAJI = "Yapay zeka sunucusu şu an gecikti, biraz sonra tekrar sorar mısın?"
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -181,7 +182,7 @@ def yeni_soru_icin_temizle(istek_id: str):
 
 # ==================== SIFIR DISK I/O BELLEK ICI SES MOTORU ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """Mikrofondan gelen ham PCM sesini temizler: DC offset, dip ugultu filtresi, sessizlik kirpma ve normalizasyon."""
+    """Mikrofon PCM verisinden DC kaymasini, dip ugultuyu ve yuksek frekans PDM hisirtisini temizler."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
@@ -191,22 +192,24 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
     # 1. DC kaymasini sifirla
     samples -= float(np.mean(samples))
 
-    # 2. Dusuk frekansli ugultu/patlamalari bastir (lineer fazli yuksek geciren filtre)
+    # 2. Dusuk frekansli ugultuyu bastir
     win = max(16, sample_rate // 100)
     if len(samples) > win:
         kernel = np.ones(win, dtype=np.float32) / float(win)
-        low_freq = np.convolve(samples, kernel, mode="same")
-        samples = samples - low_freq
+        samples = samples - np.convolve(samples, kernel, mode="same")
+
+    # 3. Yuksek frekans PDM hisirtisini yumusat (insan sesi 300-3500 Hz korunur)
+    if len(samples) > 3:
+        samples = np.convolve(samples, np.array([0.2, 0.6, 0.2], dtype=np.float32), mode="same")
 
     peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
 
-    # Sadece ortam gurultusu veya sessizlik varsa STT'ye gondermeden yakala
-    if peak < 180.0 or rms < 35.0:
+    if peak < 180.0 or rms < 30.0:
         return b"", rms
 
-    # 3. Bas ve sondaki bos sessizligi kirp (Whisper halucinasyonunu azaltir)
-    esik = max(150.0, peak * 0.04)
+    # 4. Bas ve sondaki bos sessizligi kirp
+    esik = max(140.0, peak * 0.04)
     aktif = np.where(np.abs(samples) > esik)[0]
     if len(aktif) < sample_rate // 8:
         return b"", rms
@@ -216,10 +219,10 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
     son = min(len(samples), int(aktif[-1]) + pad)
     samples = samples[bas:son]
 
-    # 4. Hedef ses seviyesine normalize et
+    # 5. Ses seviyesini normalize et
     yeni_peak = float(np.max(np.abs(samples)))
     if yeni_peak > 100.0:
-        kazanc = min(12.0, 26000.0 / yeni_peak)
+        kazanc = min(14.0, 26000.0 / yeni_peak)
         samples = np.clip(samples * kazanc, -32767.0, 32767.0)
 
     return samples.astype("<i2").tobytes(), rms
@@ -376,7 +379,6 @@ def transkript_gecerli_mi(metin: str) -> bool:
 
 
 async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]:
-    """(transkript, stt_basarili) doner. stt_basarili=True ve transkript='' ise ses anlasilamadi demektir."""
     if not GROQ_API_KEY:
         return "", False
 
@@ -398,7 +400,7 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
             ("temperature", "0"),
             (
                 "prompt",
-                "Sentio akıllı ev asistanı. Gaziantep, Hatay, İstanbul, Ankara hava durumu nasıl? "
+                "Sentio akıllı ev asistanı. Selamun aleyküm, merhaba. Gaziantep, Hatay, İstanbul, Ankara hava durumu nasıl? "
                 "Bugün veya yarın hava kaç derece? Saat kaç? Kapıya bak, fotoğraf çek, zili çal.",
             ),
             ("response_format", "json"),
@@ -437,12 +439,21 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
     return "", False
 
 
-async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = "") -> str:
-    if not GROQ_API_KEY or not soru:
-        return ""
+GROQ_LLM_MODELLERI = (
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+)
 
-    def _chat() -> str:
-        for groq_model in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
+
+async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = "") -> tuple[str, str]:
+    """(yanit, son_hata) dondurur."""
+    if not GROQ_API_KEY or not soru:
+        return "", "GROQ_API_KEY yok"
+
+    def _chat() -> tuple[str, str]:
+        son_err = ""
+        for groq_model in GROQ_LLM_MODELLERI:
             try:
                 payload = json.dumps({
                     "model": groq_model,
@@ -472,16 +483,24 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
                             yanit = temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
                             if yanit:
                                 print(f"[{istek_id}][GROQ YEDEK] model={groq_model} OK")
-                                return yanit
+                                return yanit, ""
+            except urllib.error.HTTPError as http_err:
+                detay = ""
+                try:
+                    detay = http_err.read().decode("utf-8", errors="ignore")[:160]
+                except Exception:
+                    pass
+                son_err = f"{groq_model}: HTTP {http_err.code} {detay}"
+                print(f"[{istek_id}][GROQ YEDEK] {son_err}")
             except Exception as err:
-                print(f"[{istek_id}][GROQ YEDEK {groq_model}] {err}")
-        return ""
+                son_err = f"{groq_model}: {type(err).__name__}: {err}"
+                print(f"[{istek_id}][GROQ YEDEK] {son_err}")
+        return "", son_err
 
     try:
         return await asyncio.to_thread(_chat)
     except Exception as e:
-        print(f"[{istek_id}][GROQ LLM YEDEK HATA] {e}")
-        return ""
+        return "", str(e)
 
 
 def canli_arama_gerekli_mi(metin: str) -> bool:
@@ -619,22 +638,24 @@ def gemini_istemcisi(yenile: bool = False):
     if _gemini_istemci is None or yenile:
         _gemini_istemci = genai.Client(
             api_key=GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=15000, api_version="v1beta"),
+            http_options=types.HttpOptions(timeout=20000),
         )
     return _gemini_istemci
 
 
-def _dusunme_ayari():
+def _model_icin_dusunme(model_adi: str):
+    """2.5 modellerinde dusunmeyi acikca kapatarak 504 zaman asimini onler."""
     if THINKING_SEVIYE in ("", "OFF", "NONE", "KAPALI"):
+        if "2.5" in model_adi:
+            try:
+                return types.ThinkingConfig(thinking_budget=0)
+            except Exception:
+                return None
         return None
     try:
         return types.ThinkingConfig(thinking_level=THINKING_SEVIYE)
-    except Exception as e:
-        print(f"[BILGI] thinking_level desteklenmiyor, varsayilan kullanilacak: {e}")
+    except Exception:
         return None
-
-
-DUSUNME = {"cfg": _dusunme_ayari()}
 
 
 async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[str, str, str]:
@@ -647,7 +668,6 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
     transkript, stt_ok = await groq_ses_coz(wav_bytes, istek_id=istek_id)
     print(f"[{istek_id}][STT] ok={stt_ok} transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
 
-    # Groq STT sorunsuz calisti ama anlamli konusma bulamadiysa uydurma cevap verme
     if stt_ok and not transkript:
         return "", ANLASILMADI_MESAJI, "YOK"
 
@@ -665,11 +685,11 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         print(f"[{istek_id}][TAVILY] sure={time.perf_counter() - t_web:.1f}s")
 
     sohbet_talimati = (
-        f"Sen Sentio adında akıllı kapı zili ve ev asistanı robotsun. Şu anki tarih ve saat: {tr_tarih_uzun()}. "
-        "Kullanıcı metni ses tanıma üzerinden geldiği için ufak harf veya telaffuz hataları içerebilir "
-        "(örneğin 'Gazi antıkta' ifadesi 'Gaziantep'te' demektir). Bağlamdan niyet anlaşılıyorsa sessizce düzeltip yanıtla. "
-        "Eğer cümle tamamen anlamsızsa veya ne sorulduğu kesinlikle anlaşılmıyorsa uydurma bilgi ya da alakasız şehir verme; "
-        f"sadece '{ANLASILMADI_MESAJI}' yaz. "
+        f"Sen Sentio adında samimi, akıllı bir kapı zili ve ev asistanı robotsun. Şu anki tarih ve saat: {tr_tarih_uzun()}. "
+        "Selamlaşmalara, sohbete ve sorulara doğal, sıcak, net Türkçe yanıt ver. "
+        "Kullanıcı metni ses tanımadan geldiği için ufak harf veya telaffuz hatalarını bağlamdan sessizce düzelt. "
+        "Sadece ve sadece cümle tamamen anlamsız harf yığınıysa uydurma yapma ve "
+        f"'{ANLASILMADI_MESAJI}' yaz. "
         "Tüm kelimelerde ç, ğ, ı, İ, ö, ş, ü harflerini doğru kullan. "
         "Yanıtın sesli okunduğunda en fazla 15 saniye sürsün (en fazla 40 kelime). "
         "Markdown, yıldız, madde işareti, parantez içi kaynak veya emoji kullanma."
@@ -689,12 +709,16 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                 if web_baglam
                 else transkript
             )
-            return await groq_metin_yanitla(yedek_istek, sohbet_talimati, istek_id=istek_id)
+            yanit, err = await groq_metin_yanitla(yedek_istek, sohbet_talimati, istek_id=istek_id)
+            if yanit:
+                return yanit
+            if err:
+                hareket_ekle("HATA", f"[{istek_id}][GROQ] {err[:160]}")
         return ""
 
     if not GEMINI_API_KEY:
         yedek = await _groq_yedek_dene()
-        return transkript, (yedek or ANLASILMADI_MESAJI), "YOK"
+        return transkript, (yedek or SUNUCU_GECIKTI_MESAJI), "YOK"
 
     def _istek_gonder() -> tuple[str, str, str]:
         global AKTIF_MODEL
@@ -702,7 +726,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         son_hata = None
 
         for model_adi in modelleri_sirala():
-            thinking = DUSUNME["cfg"] if ("2.5" in model_adi or "3" in model_adi) else None
+            thinking = _model_icin_dusunme(model_adi)
             araclar_aktif = True
 
             for deneme in range(2):
@@ -774,13 +798,11 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                         break
 
                     if any(k in hata_kucuk for k in ["504", "503", "deadline", "timed out", "timeout", "unavailable"]):
-                        MODEL_COOLDOWN[model_adi] = time.time() + 180
+                        MODEL_COOLDOWN[model_adi] = time.time() + 120
                         client = gemini_istemcisi(yenile=True)
                         break
 
                     if deneme == 0:
-                        if thinking is not None and "thinking" in hata_kucuk:
-                            DUSUNME["cfg"] = None
                         thinking = None
                         araclar_aktif = False
                         if any(k in hata_kucuk for k in ["connect", "ssl", "protocol", "disconnected", "reset", "eof", "broken pipe"]):
@@ -791,21 +813,21 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
         if son_hata:
             raise son_hata
-        return transkript, ANLASILMADI_MESAJI, "YOK"
+        return transkript, (SUNUCU_GECIKTI_MESAJI if transkript else ANLASILMADI_MESAJI), "YOK"
 
     try:
         t_gem = time.perf_counter()
-        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=28.0)
+        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=24.0)
         durum_state["son_hata"] = ""
         print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} sure={time.perf_counter() - t_gem:.1f}s")
         return sonuc
     except asyncio.TimeoutError:
-        durum_state["son_hata"] = "Gemini zaman aşımı (28 sn)"
+        durum_state["son_hata"] = "Gemini zaman aşımı (24 sn)"
         hareket_ekle("HATA", f"[{istek_id}] Gemini zaman aşımı, Groq yedeğe geçildi")
         yedek_cevap = await _groq_yedek_dene()
         if yedek_cevap:
             return transkript, yedek_cevap, "YOK"
-        return transkript, ANLASILMADI_MESAJI, "YOK"
+        return transkript, (SUNUCU_GECIKTI_MESAJI if transkript else ANLASILMADI_MESAJI), "YOK"
     except Exception as e:
         hata_metni = f"{type(e).__name__}: {e}"
         durum_state["son_hata"] = hata_metni[:220]
@@ -818,31 +840,49 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
         if "API_KEY_INVALID" in hata_metni or "API key not valid" in hata_metni:
             return transkript, "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
-        return transkript, ANLASILMADI_MESAJI, "YOK"
+        return transkript, (SUNUCU_GECIKTI_MESAJI if transkript else ANLASILMADI_MESAJI), "YOK"
 
 
 # ==================== DIAGNOSTIK TEST UC NOKTASI ====================
 @app.get("/ai-test")
 async def ai_test():
-    if not GEMINI_API_KEY:
-        return JSONResponse({"ok": False, "hata": "GEMINI_API_KEY tanımlı değil"}, status_code=500)
-
-    def _test():
+    def _gemini_test():
+        if not GEMINI_API_KEY:
+            return {"ok": False, "hata": "GEMINI_API_KEY tanımlı değil"}
         client = gemini_istemcisi(yenile=True)
         hatalar = {}
         for m in ADAY_MODELLER:
             try:
+                t0 = time.perf_counter()
                 r = client.models.generate_content(
                     model=m,
                     contents="Sadece 'Sentio hazır' yaz.",
+                    config=types.GenerateContentConfig(thinking_config=_model_icin_dusunme(m)),
                 )
-                return {"ok": True, "model": m, "cevap": (r.text or "").strip(), "denenen_hatalar": hatalar}
+                return {
+                    "ok": True,
+                    "model": m,
+                    "sure_sn": round(time.perf_counter() - t0, 2),
+                    "cevap": (r.text or "").strip(),
+                    "denenen_hatalar": hatalar,
+                }
             except Exception as e:
                 hatalar[m] = f"{type(e).__name__}: {str(e)[:180]}"
         return {"ok": False, "hatalar": hatalar}
 
-    sonuc = await asyncio.to_thread(_test)
-    return JSONResponse(sonuc, status_code=200 if sonuc.get("ok") else 502)
+    gem_sonuc = await asyncio.to_thread(_gemini_test)
+    groq_cevap, groq_hata = await groq_metin_yanitla(
+        "Sadece 'Groq hazır' yaz.",
+        "Kısa Türkçe yanıt ver.",
+        istek_id="test",
+    )
+    groq_sonuc = {"ok": bool(groq_cevap), "cevap": groq_cevap, "hata": groq_hata}
+
+    genel_ok = bool(gem_sonuc.get("ok") or groq_sonuc.get("ok"))
+    return JSONResponse(
+        {"ok": genel_ok, "gemini": gem_sonuc, "groq": groq_sonuc},
+        status_code=200 if genel_ok else 502,
+    )
 
 
 # ==================== ESP32 UC NOKTALARI ====================
