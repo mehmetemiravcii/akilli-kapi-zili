@@ -111,6 +111,10 @@ durum_state = {
     "son_yanit_pcm": b"",
     "son_yanit_metin": "",
     "aktif_istek_id": "",
+    "son_kayit_ham_wav": b"",
+    "son_kayit_temiz_wav": b"",
+    "son_kayit_saat": "",
+    "son_kayit_bilgi": "",
     "hareketler": [],
 }
 
@@ -186,7 +190,6 @@ def sabit_hisirti_temizle(samples: np.ndarray) -> np.ndarray:
         mag = np.abs(spec)
         phase = np.angle(spec)
 
-        # En dusuk enerjili %20 kareyi sabit dip gurultu profili olarak al
         enerjiler = np.mean(mag * mag, axis=1)
         k = max(3, int(n_frames * 0.20))
         sessiz_idx = np.argpartition(enerjiler, k)[:k]
@@ -471,7 +474,6 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
 
 
 def groq_modellerini_guncelle(zorla: bool = False) -> list[str]:
-    """Groq API'den hesapta aktif olan sohbet modellerini otomatik ceker."""
     global GROQ_ADAY_MODELLER, _GROQ_KESIF_ZAMANI
     simdi = time.time()
     if not GROQ_API_KEY:
@@ -736,7 +738,6 @@ def gemini_istemcisi(yenile: bool = False):
 
 
 def gemini_modellerini_kesfet(client, zorla: bool = False) -> list[str]:
-    """API anahtarinin erisebildigi aktif generateContent Gemini modellerini otomatik kesfeder."""
     global ADAY_MODELLER, AKTIF_MODEL, _GEMINI_KESIF_ZAMANI
     simdi = time.time()
     if not zorla and _GEMINI_KESIF_ZAMANI > 0 and (simdi - _GEMINI_KESIF_ZAMANI) < 600:
@@ -975,7 +976,6 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                             continue
                         break
 
-            # Ilk turda hepsi basarisiz olduysa aktif model listesini tazele ve 1 kez daha dene
             if tur == 0:
                 eski = list(ADAY_MODELLER)
                 yeni = gemini_modellerini_kesfet(client, zorla=True)
@@ -1059,6 +1059,39 @@ async def ai_test():
     return JSONResponse(
         {"ok": genel_ok, "gemini": gem_sonuc, "groq": groq_sonuc},
         status_code=200 if genel_ok else 502,
+    )
+
+
+# ==================== BILGISAYARDAN MIKROFON KAYDI DINLEME UC NOKTALARI ====================
+@app.get("/son-kayit-ham.wav")
+async def son_kayit_ham_wav():
+    wav = durum_state["son_kayit_ham_wav"]
+    if not wav:
+        return Response(status_code=404)
+    return Response(
+        content=wav,
+        media_type="audio/wav",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": 'inline; filename="sentio_ham_kayit.wav"',
+            "Content-Length": str(len(wav)),
+        },
+    )
+
+
+@app.get("/son-kayit-temiz.wav")
+async def son_kayit_temiz_wav():
+    wav = durum_state["son_kayit_temiz_wav"]
+    if not wav:
+        return Response(status_code=404)
+    return Response(
+        content=wav,
+        media_type="audio/wav",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": 'inline; filename="sentio_temiz_kayit.wav"',
+            "Content-Length": str(len(wav)),
+        },
     )
 
 
@@ -1180,13 +1213,24 @@ async def sesli_sor(
 
     yeni_soru_icin_temizle(istek_id)
 
-    temiz_pcm, rms = await asyncio.to_thread(pcm_on_isle, ham_pcm, sr)
+    # Bilgisayardan dinleyebilmek icin ESP32'den gelen ham kaydi WAV olarak sakla
+    ham_duzgun = ham_pcm[: (len(ham_pcm) & ~1)]
+    ham_wav = pcm_to_wav(ham_duzgun, sr)
+    ham_sure = (len(ham_duzgun) // 2) / float(sr)
+
+    temiz_pcm, rms = await asyncio.to_thread(pcm_on_isle, ham_duzgun, sr)
     print(f"[{istek_id}][AUDIO-DSP] temiz_bayt={len(temiz_pcm)} rms={rms:.1f}")
 
+    durum_state["son_kayit_ham_wav"] = ham_wav
+    durum_state["son_kayit_saat"] = tr_tam_zaman()
+    durum_state["son_kayit_bilgi"] = f"{ham_sure:.1f} sn | {sr} Hz | RMS: {rms:.0f} | {len(ham_duzgun) // 1024} KB"
+
     if not temiz_pcm:
+        durum_state["son_kayit_temiz_wav"] = b""
         soru, cevap, komut = "", ANLASILMADI_MESAJI, "YOK"
     else:
         wav_veri = pcm_to_wav(temiz_pcm, sr)
+        durum_state["son_kayit_temiz_wav"] = wav_veri
         soru, cevap, komut = await gemini_sesli_yanitla(wav_veri, istek_id=istek_id)
 
     cevap = cevabi_sigdir(cevap, x_max_pcm)
@@ -1339,6 +1383,10 @@ async def panel_hareket_temizle():
     durum_state["son_soru"] = ""
     durum_state["son_cevap"] = ""
     durum_state["son_hata"] = ""
+    durum_state["son_kayit_ham_wav"] = b""
+    durum_state["son_kayit_temiz_wav"] = b""
+    durum_state["son_kayit_saat"] = ""
+    durum_state["son_kayit_bilgi"] = ""
     return {"ok": True}
 
 
@@ -1355,6 +1403,10 @@ async def panel_durum():
         "son_hata": durum_state["son_hata"],
         "foto_var": len(kamera_state["jpeg"]) > 0,
         "foto_saat": kamera_state["saat"],
+        "kayit_var": len(durum_state["son_kayit_ham_wav"]) > 0,
+        "temiz_kayit_var": len(durum_state["son_kayit_temiz_wav"]) > 0,
+        "kayit_saat": durum_state["son_kayit_saat"],
+        "kayit_bilgi": durum_state["son_kayit_bilgi"],
         "api_hazir": bool(GEMINI_API_KEY),
         "groq_hazir": bool(GROQ_API_KEY),
         "tavily_hazir": bool(TAVILY_API_KEY),
@@ -1521,6 +1573,35 @@ async def ana_sayfa():
     color: #dbeafe;
   }
 
+  .audio-item {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+  .audio-item:last-child { margin-bottom: 0; }
+  .audio-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #cbd5e1;
+  }
+  .audio-head a {
+    color: #38bdf8;
+    text-decoration: none;
+    font-size: 11px;
+  }
+  .audio-head a:hover { text-decoration: underline; }
+  audio {
+    width: 100%;
+    height: 36px;
+    display: block;
+  }
+
   .qa-box {
     background: var(--card-2);
     border: 1px solid var(--border);
@@ -1653,6 +1734,32 @@ async def ana_sayfa():
       <div class="card">
         <div class="card-head">
           <div>
+            <h2>Son Mikrofon Kaydı (PC'den Dinle)</h2>
+            <div class="sub" id="kayitBilgi">Henüz ses kaydı gelmedi</div>
+          </div>
+        </div>
+        <div id="kayitBos" class="sub">BOOT tuşuyla konuşup bıraktığında ses kaydın otomatik burada görünür.</div>
+        <div id="kayitKutu" style="display:none;">
+          <div class="audio-item">
+            <div class="audio-head">
+              <span>1. ESP32'den Gelen Kayıt</span>
+              <a id="hamIndir" href="/son-kayit-ham.wav" download="sentio_ham_kayit.wav">WAV İndir</a>
+            </div>
+            <audio id="hamAudio" controls preload="none"></audio>
+          </div>
+          <div class="audio-item" id="temizKutu">
+            <div class="audio-head">
+              <span>2. Filtrelenmiş Kayıt (Whisper'a Giden)</span>
+              <a id="temizIndir" href="/son-kayit-temiz.wav" download="sentio_temiz_kayit.wav">WAV İndir</a>
+            </div>
+            <audio id="temizAudio" controls preload="none"></audio>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
             <h2>Son Hareketler &amp; Sesli Sohbet</h2>
             <div class="sub">Sorulan sorular, AI yanıtları, zil ve kamera kayıtları</div>
           </div>
@@ -1672,6 +1779,7 @@ async def ana_sayfa():
 
 <script>
 let sonFotoSaat = "";
+let sonKayitSaat = "";
 let yenileniyor = false;
 
 function escHtml(str) {
@@ -1712,6 +1820,38 @@ async function yenile() {
 
     document.getElementById('saatBilgi').textContent = 'Sunucu Saati: ' + d.saat;
     document.getElementById('durumMetin').textContent = 'Aktif Ekran Mesajı: ' + d.metin;
+
+    // Mikrofon kaydi oynaticilarini yalnizca yeni kayit geldiginde guncelle
+    const kayitBos = document.getElementById('kayitBos');
+    const kayitKutu = document.getElementById('kayitKutu');
+    const temizKutu = document.getElementById('temizKutu');
+    if (d.kayit_var) {
+      kayitBos.style.display = 'none';
+      kayitKutu.style.display = 'block';
+      document.getElementById('kayitBilgi').textContent = (d.kayit_saat || '') + ' — ' + (d.kayit_bilgi || '');
+      temizKutu.style.display = d.temiz_kayit_var ? 'block' : 'none';
+
+      if (d.kayit_saat && d.kayit_saat !== sonKayitSaat) {
+        sonKayitSaat = d.kayit_saat;
+        const ts = Date.now();
+        const hamEl = document.getElementById('hamAudio');
+        hamEl.src = '/son-kayit-ham.wav?t=' + ts;
+        hamEl.load();
+        document.getElementById('hamIndir').href = '/son-kayit-ham.wav?t=' + ts;
+
+        if (d.temiz_kayit_var) {
+          const temizEl = document.getElementById('temizAudio');
+          temizEl.src = '/son-kayit-temiz.wav?t=' + ts;
+          temizEl.load();
+          document.getElementById('temizIndir').href = '/son-kayit-temiz.wav?t=' + ts;
+        }
+      }
+    } else {
+      sonKayitSaat = "";
+      kayitBos.style.display = 'block';
+      kayitKutu.style.display = 'none';
+      document.getElementById('kayitBilgi').textContent = 'Henüz ses kaydı gelmedi';
+    }
 
     const qaBox = document.getElementById('sonSohbetBox');
     if (d.son_soru) {
