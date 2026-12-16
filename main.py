@@ -222,88 +222,38 @@ def yeni_soru_icin_temizle(istek_id: str):
 
 
 # ==================== SIFIR DISK I/O BELLEK ICI SES MOTORU ====================
-def sabit_hisirti_temizle(samples: np.ndarray) -> np.ndarray:
-    n_fft = 512
-    hop = 256
-    if len(samples) < n_fft * 6:
-        return samples
-
-    try:
-        win = np.hanning(n_fft).astype(np.float32)
-        pad_len = (hop - (len(samples) - n_fft) % hop) % hop
-        padded = np.pad(samples, (0, pad_len), mode="constant")
-        n_frames = 1 + (len(padded) - n_fft) // hop
-
-        frames = np.lib.stride_tricks.as_strided(
-            padded,
-            shape=(n_frames, n_fft),
-            strides=(padded.strides[0] * hop, padded.strides[0]),
-        ).copy()
-
-        spec = np.fft.rfft(frames * win, axis=1)
-        mag = np.abs(spec)
-        phase = np.angle(spec)
-
-        enerjiler = np.mean(mag * mag, axis=1)
-        k = max(3, int(n_frames * 0.20))
-        sessiz_idx = np.argpartition(enerjiler, k)[:k]
-        gurultu_profili = np.median(mag[sessiz_idx], axis=0)
-
-        # Sabit PDM hisirtisini agresif temizle
-        temiz_mag = np.maximum(mag - 1.65 * gurultu_profili, 0.03 * mag)
-        temiz_frames = np.fft.irfft(temiz_mag * np.exp(1j * phase), n=n_fft, axis=1).astype(np.float32)
-
-        out = np.zeros(len(padded), dtype=np.float32)
-        wsum = np.zeros(len(padded), dtype=np.float32)
-        for i in range(n_frames):
-            s = i * hop
-            out[s:s + n_fft] += temiz_frames[i] * win
-            wsum[s:s + n_fft] += win * win
-
-        mask = wsum > 1e-6
-        out[mask] /= wsum[mask]
-        return out[:len(samples)]
-    except Exception:
-        return samples
-
-
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
+    """Sesi bozmadan DC kaymasini alir, bos sessizligi kirpar ve nazikce normalize eder."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
 
     samples = np.frombuffer(pcm_bytes[:n], dtype="<i2").astype(np.float32)
+
+    # 1. Sadece DC kaymasini sifirla (frekans spektrumuna dokunmaz)
     samples -= float(np.mean(samples))
-
-    win = max(16, sample_rate // 100)
-    if len(samples) > win:
-        kernel = np.ones(win, dtype=np.float32) / float(win)
-        samples = samples - np.convolve(samples, kernel, mode="same")
-
-    samples = sabit_hisirti_temizle(samples)
-
-    if len(samples) > 3:
-        samples = np.convolve(samples, np.array([0.2, 0.6, 0.2], dtype=np.float32), mode="same")
 
     peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
 
-    if peak < 150.0 or rms < 25.0:
+    if peak < 140.0 or rms < 20.0:
         return b"", rms
 
-    esik = max(120.0, peak * 0.04)
+    # 2. Bas ve sondaki bos sessizligi kirp
+    esik = max(110.0, peak * 0.035)
     aktif = np.where(np.abs(samples) > esik)[0]
     if len(aktif) < sample_rate // 8:
         return b"", rms
 
-    pad = int(sample_rate * 0.18)
+    pad = int(sample_rate * 0.16)
     bas = max(0, int(aktif[0]) - pad)
     son = min(len(samples), int(aktif[-1]) + pad)
     samples = samples[bas:son]
 
+    # 3. Ses karakterini bozmadan nazik normalizasyon
     yeni_peak = float(np.max(np.abs(samples)))
     if yeni_peak > 80.0:
-        kazanc = min(16.0, 26000.0 / yeni_peak)
+        kazanc = min(6.0, 24000.0 / yeni_peak)
         samples = np.clip(samples * kazanc, -32767.0, 32767.0)
 
     return samples.astype("<i2").tobytes(), rms
@@ -821,7 +771,7 @@ def komutu_uygula(komut: str):
         hareket_ekle("KOMUT", "Komutla kapı zili tetiklendi")
     elif k == "ACIL_DURUM":
         durum_state["son_olay_zamani"] = tr_tam_zaman()
-        durum_guncelle(tur="ACIL", ifade="ACIL", metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})")
+        durum_guncelle(tur="ACIL", ifade="NORMAL", metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})")
         hareket_ekle("KOMUT", "Komutla ACİL DURUM tetiklendi!")
     elif k == "SIFIRLA":
         durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
@@ -1197,12 +1147,7 @@ async def ai_test():
         "Kısa Türkçe yanıt ver.",
         istek_id="test",
     )
-    groq_sonuc = {
-        "ok": bool(groq_cevap),
-        "cevap": groq_cevap,
-        "kesfedilen_modeller": groq_modeller,
-        "hata": groq_hata,
-    }
+    groq_sonuc = {"ok": bool(groq_cevap), "cevap": groq_cevap, "kesfedilen_modeller": groq_modeller, "hata": groq_hata}
 
     genel_ok = bool(gem_sonuc.get("ok") or groq_sonuc.get("ok"))
     return JSONResponse(
