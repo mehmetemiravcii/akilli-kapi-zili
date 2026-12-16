@@ -223,14 +223,14 @@ def yeni_soru_icin_temizle(istek_id: str):
 
 # ==================== SIFIR DISK I/O BELLEK ICI SES MOTORU ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """Sesi bozmadan DC kaymasini alir, bos sessizligi kirpar ve nazikce normalize eder."""
+    """Ses karakterini bozmadan DC kaymasini, dip hisirtiyi ve bos sessizligi temizler."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
 
     samples = np.frombuffer(pcm_bytes[:n], dtype="<i2").astype(np.float32)
 
-    # 1. Sadece DC kaymasini sifirla (frekans spektrumuna dokunmaz)
+    # 1. DC kaymasini al
     samples -= float(np.mean(samples))
 
     peak = float(np.max(np.abs(samples)))
@@ -239,9 +239,13 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
     if peak < 140.0 or rms < 20.0:
         return b"", rms
 
-    # 2. Bas ve sondaki bos sessizligi kirp
-    esik = max(110.0, peak * 0.035)
-    aktif = np.where(np.abs(samples) > esik)[0]
+    # 2. Konusma disindaki dusuk seviyeli sabit hisirtiyi yumusakca bastir (sesi bogmaz)
+    gate_esik = max(95.0, peak * 0.025)
+    maske = np.abs(samples) < gate_esik
+    samples[maske] *= 0.12
+
+    # 3. Bas ve sondaki bos sessizligi kirp
+    aktif = np.where(np.abs(samples) > gate_esik * 1.3)[0]
     if len(aktif) < sample_rate // 8:
         return b"", rms
 
@@ -250,13 +254,14 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
     son = min(len(samples), int(aktif[-1]) + pad)
     samples = samples[bas:son]
 
-    # 3. Ses karakterini bozmadan nazik normalizasyon
+    # 4. Hisirtiyi asiri sisirmeden (maks 3.5x) dengeli seviyeye cek
     yeni_peak = float(np.max(np.abs(samples)))
     if yeni_peak > 80.0:
-        kazanc = min(6.0, 24000.0 / yeni_peak)
+        kazanc = min(3.5, 25000.0 / yeni_peak)
         samples = np.clip(samples * kazanc, -32767.0, 32767.0)
 
     return samples.astype("<i2").tobytes(), rms
+
 
 
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
