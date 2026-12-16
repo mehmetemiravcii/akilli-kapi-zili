@@ -52,11 +52,9 @@ AKTIF_MODEL = ADAY_MODELLER[0] if ADAY_MODELLER else "gemini-2.5-flash"
 MODEL_COOLDOWN: dict[str, float] = {}
 _GEMINI_KESIF_ZAMANI = 0.0
 
-# Yalnizca Turkcede stabil ve tekrarsiz calisan Groq sohbet modelleri
-GROQ_STABIL_MODELLER = (
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
-)
+_GROQ_MODELLER: list[str] = []
+_GROQ_KESIF_ZAMANI = 0.0
+_GROQ_YASAKLI: set[str] = set()
 
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
@@ -444,7 +442,7 @@ async def metni_pcm_yap(
         return b""
 
 
-# ==================== GROQ WHISPER + STABIL GROQ LLM ====================
+# ==================== GROQ WHISPER + OTOMATIK GROQ LLM ====================
 WHISPER_HAYALETLER = (
     "altyazı",
     "izlediğiniz için teşekkür",
@@ -531,6 +529,63 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
     return "", False
 
 
+def _groq_modellerini_getir(zorla: bool = False) -> list[str]:
+    global _GROQ_MODELLER, _GROQ_KESIF_ZAMANI
+    simdi = time.time()
+    if not GROQ_API_KEY:
+        return []
+    if not zorla and _GROQ_MODELLER and (simdi - _GROQ_KESIF_ZAMANI) < 600:
+        return [m for m in _GROQ_MODELLER if m not in _GROQ_YASAKLI]
+
+    try:
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/models",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "User-Agent": "SentioAssistant/1.0",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            if resp.status == 200:
+                veri = json.loads(resp.read().decode("utf-8"))
+                yasak = (
+                    "whisper", "tts", "guard", "safeguard", "prompt-guard",
+                    "playai", "orpheus", "compound", "embed", "vision",
+                    "canopylabs", "audio", "speech", "allam", "distil",
+                )
+                bulunan = []
+                for item in veri.get("data", []):
+                    mid = str(item.get("id", "")).strip()
+                    if not mid or mid in _GROQ_YASAKLI or not item.get("active", True):
+                        continue
+                    if any(y in mid.lower() for y in yasak):
+                        continue
+                    bulunan.append(mid)
+
+                def oncelik(isim: str) -> tuple[int, str]:
+                    l = isim.lower()
+                    if "llama-4" in l or "llama-3.3" in l:
+                        return (0, isim)
+                    if "llama-3" in l or "llama" in l:
+                        return (1, isim)
+                    if "kimi" in l or "gemma" in l or "mixtral" in l:
+                        return (2, isim)
+                    if "qwen" in l:
+                        return (3, isim)
+                    return (4, isim)
+
+                bulunan.sort(key=oncelik)
+                if bulunan:
+                    _GROQ_MODELLER = bulunan[:6]
+                    _GROQ_KESIF_ZAMANI = simdi
+                    print(f"[GROQ KESIF] Aktif modeller: {_GROQ_MODELLER}")
+    except Exception as e:
+        print(f"[GROQ KESIF HATA] {e}")
+
+    return [m for m in _GROQ_MODELLER if m not in _GROQ_YASAKLI]
+
+
 async def groq_metin_yanitla(
     soru: str,
     sistem_talimati: str,
@@ -548,49 +603,62 @@ async def groq_metin_yanitla(
             mesajlar.append({"role": "assistant", "content": h["cevap"]})
         mesajlar.append({"role": "user", "content": soru})
 
-        for groq_model in GROQ_STABIL_MODELLER:
-            try:
-                payload = json.dumps({
-                    "model": groq_model,
-                    "messages": mesajlar,
-                    "temperature": 0.2,
-                    "max_tokens": 150,
-                    "frequency_penalty": 0.5,
-                    "presence_penalty": 0.25,
-                }).encode("utf-8")
+        modeller = _groq_modellerini_getir(zorla=False)
+        if not modeller:
+            modeller = _groq_modellerini_getir(zorla=True)
 
-                req = urllib.request.Request(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    data=payload,
-                    headers={
-                        "Authorization": f"Bearer {GROQ_API_KEY}",
-                        "Content-Type": "application/json",
-                        "User-Agent": "SentioAssistant/1.0",
-                    },
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=14.0) as resp:
-                    if resp.status == 200:
-                        veri = json.loads(resp.read().decode("utf-8"))
-                        secenekler = veri.get("choices") or []
-                        if secenekler:
-                            yanit = temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
-                            if yanit:
-                                print(f"[{istek_id}][GROQ] model={groq_model} OK")
-                                return yanit, ""
-            except urllib.error.HTTPError as http_err:
-                detay = ""
+        for groq_model in modeller:
+            for ceza_aktif in (True, False):
                 try:
-                    detay = http_err.read().decode("utf-8", errors="ignore")[:100]
-                except Exception:
-                    pass
-                h = f"{groq_model}: HTTP {http_err.code} {detay}"
-                hatalar.append(h)
-                print(f"[{istek_id}][GROQ YEDEK] {h}")
-            except Exception as err:
-                h = f"{groq_model}: {type(err).__name__}: {str(err)[:80]}"
-                hatalar.append(h)
-                print(f"[{istek_id}][GROQ YEDEK] {h}")
+                    govde = {
+                        "model": groq_model,
+                        "messages": mesajlar,
+                        "temperature": 0.2,
+                        "max_tokens": 280,
+                    }
+                    if ceza_aktif:
+                        govde["frequency_penalty"] = 0.6
+                        govde["presence_penalty"] = 0.3
+
+                    req = urllib.request.Request(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        data=json.dumps(govde).encode("utf-8"),
+                        headers={
+                            "Authorization": f"Bearer {GROQ_API_KEY}",
+                            "Content-Type": "application/json",
+                            "User-Agent": "SentioAssistant/1.0",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=14.0) as resp:
+                        if resp.status == 200:
+                            veri = json.loads(resp.read().decode("utf-8"))
+                            secenekler = veri.get("choices") or []
+                            if secenekler:
+                                yanit = temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
+                                if yanit:
+                                    print(f"[{istek_id}][GROQ] model={groq_model} OK")
+                                    return yanit, ""
+                    break
+                except urllib.error.HTTPError as http_err:
+                    detay = ""
+                    try:
+                        detay = http_err.read().decode("utf-8", errors="ignore")[:100]
+                    except Exception:
+                        pass
+                    if http_err.code == 400 and ceza_aktif:
+                        continue
+                    if http_err.code == 404:
+                        _GROQ_YASAKLI.add(groq_model)
+                    h = f"{groq_model}: HTTP {http_err.code} {detay}"
+                    hatalar.append(h)
+                    print(f"[{istek_id}][GROQ YEDEK] {h}")
+                    break
+                except Exception as err:
+                    h = f"{groq_model}: {type(err).__name__}: {str(err)[:80]}"
+                    hatalar.append(h)
+                    print(f"[{istek_id}][GROQ YEDEK] {h}")
+                    break
 
         return "", " | ".join(hatalar)[:240]
 
@@ -752,7 +820,7 @@ def komutu_uygula(komut: str):
         hareket_ekle("KOMUT", "Komutla kapı zili tetiklendi")
     elif k == "ACIL_DURUM":
         durum_state["son_olay_zamani"] = tr_tam_zaman()
-        durum_guncelle(tur="ACIL", ifade="NORMAL", metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})")
+        durum_guncelle(tur="ACIL", ifade="ACIL", metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})")
         hareket_ekle("KOMUT", "Komutla ACİL DURUM tetiklendi!")
     elif k == "SIFIRLA":
         durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
@@ -763,7 +831,6 @@ def temiz_ses_metni(metin: str) -> str:
     t = re.sub(r"<think>.*?</think>", "", metin or "", flags=re.DOTALL | re.IGNORECASE)
     t = re.sub(r"[*_`#>]+", "", t)
     t = re.sub(r"\s+", " ", t).strip()
-    # Tekrar eden cumle dongulerini temizle
     cumleler = re.split(r"(?<=[.!?])\s+", t)
     gorulen = set()
     temiz_liste = []
@@ -914,7 +981,6 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
             tavily_cache["baglam"] = tavily_web_ara_sync(sorgu, istek_id=istek_id)
         return tavily_cache["baglam"]
 
-    # Sade, net, modelleri yormayan sistem talimati
     sohbet_talimati = (
         f"Sen Sentio adında akıllı kapı zili ve ev asistanısın. Bugün {tr_tarih_uzun()}. "
         "Sorulara doğal, doğru ve net Türkçe cevap ver. "
@@ -1124,12 +1190,18 @@ async def ai_test():
         return {"ok": False, "kesfedilen_modeller": modeller, "hatalar": hatalar}
 
     gem_sonuc = await asyncio.to_thread(_gemini_test)
+    groq_modeller = await asyncio.to_thread(_groq_modellerini_getir, True)
     groq_cevap, groq_hata = await groq_metin_yanitla(
         "Sadece 'Groq hazır' yaz.",
         "Kısa Türkçe yanıt ver.",
         istek_id="test",
     )
-    groq_sonuc = {"ok": bool(groq_cevap), "cevap": groq_cevap, "hata": groq_hata}
+    groq_sonuc = {
+        "ok": bool(groq_cevap),
+        "cevap": groq_cevap,
+        "kesfedilen_modeller": groq_modeller,
+        "hata": groq_hata,
+    }
 
     genel_ok = bool(gem_sonuc.get("ok") or groq_sonuc.get("ok"))
     return JSONResponse(
