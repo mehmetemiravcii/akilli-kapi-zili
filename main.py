@@ -31,6 +31,7 @@ ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 THINKING_SEVIYE = os.environ.get("GEMINI_THINKING_LEVEL", "OFF").strip().upper()
 
 EMEKLI_MODELLER = {
+    "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
     "gemini-1.5-flash",
@@ -40,7 +41,6 @@ EMEKLI_MODELLER = {
 ADAY_MODELLER: list[str] = []
 for m in [
     ENV_MODEL,
-    "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
     "gemini-3.5-flash",
     "gemini-3-flash-preview",
@@ -60,10 +60,13 @@ _GROQ_KESIF_ZAMANI = 0.0
 
 TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
-VARSAYILAN_MAX_PCM = 576000
+VARSAYILAN_MAX_PCM = 960000  # ~30 sn (ESP32 1 MB PSRAM tamponuna tam sigar, 0.25x icin guvenli)
 KARAKTER_PER_SANIYE = 20
 ANLASILMADI_MESAJI = "Seni tam anlayamadım, tekrar sorar mısın?"
 SUNUCU_GECIKTI_MESAJI = "Yapay zeka sunucusu şu an gecikti, biraz sonra tekrar sorar mısın?"
+
+MAX_HAFIZA_TUR = 6
+HAFIZA_SURESI_SN = 900  # 15 dakika hareketsizlikte eski sohbet otomatik duser
 
 TR_TZ = timezone(timedelta(hours=3))
 
@@ -109,7 +112,7 @@ def hiz_degerini_sinirla(hiz) -> float:
         v = float(hiz)
     except (TypeError, ValueError):
         return 1.0
-    return max(0.5, min(2.0, round(v, 2)))
+    return max(0.25, min(2.0, round(v, 2)))
 
 
 def hiz_to_edge_rate(hiz: float) -> str:
@@ -117,7 +120,7 @@ def hiz_to_edge_rate(hiz: float) -> str:
     return f"{yuzde:+d}%"
 
 
-# ==================== SISTEM DURUMU VE HAREKET GECMISI ====================
+# ==================== SISTEM DURUMU, HAFIZA VE HAREKET GECMISI ====================
 durum_state = {
     "id": 1,
     "tur": "HAZIR",
@@ -138,6 +141,7 @@ durum_state = {
     "son_kayit_temiz_wav": b"",
     "son_kayit_saat": "",
     "son_kayit_bilgi": "",
+    "sohbet_gecmisi": [],
     "hareketler": [],
 }
 
@@ -146,6 +150,34 @@ kamera_state = {
     "saat": "",
     "istek": False,
 }
+
+
+def hafiza_getir() -> list[dict]:
+    simdi = time.time()
+    gecerli = [
+        h for h in durum_state["sohbet_gecmisi"]
+        if (simdi - h.get("zaman", 0.0)) <= HAFIZA_SURESI_SN
+    ]
+    gecerli = gecerli[-MAX_HAFIZA_TUR:]
+    durum_state["sohbet_gecmisi"] = gecerli
+    return list(gecerli)
+
+
+def hafizaya_ekle(soru: str, cevap: str, guncel: bool = False):
+    s = (soru or "").strip()
+    c = (cevap or "").strip()
+    if not s or not c:
+        return
+    if c in (ANLASILMADI_MESAJI, SUNUCU_GECIKTI_MESAJI):
+        return
+    gecmis = hafiza_getir()
+    gecmis.append({
+        "soru": s[:240],
+        "cevap": c[:320],
+        "zaman": time.time(),
+        "guncel": bool(guncel),
+    })
+    durum_state["sohbet_gecmisi"] = gecmis[-MAX_HAFIZA_TUR:]
 
 
 def hareket_ekle(tur: str, aciklama: str):
@@ -384,13 +416,14 @@ async def metni_pcm_yap(
     hedef_hiz = hiz_degerini_sinirla(durum_state["tts_hiz"] if hiz is None else hiz)
     try:
         mp3_buf = bytearray()
-        for edge_deneme in range(2):
+        deneme_hizlari = [hedef_hiz, 0.5 if hedef_hiz < 0.5 else hedef_hiz]
+        for idx, d_hiz in enumerate(deneme_hizlari):
             try:
-                mp3_buf = await asyncio.wait_for(_edge_mp3_al(metin, hiz=hedef_hiz), timeout=14.0)
+                mp3_buf = await asyncio.wait_for(_edge_mp3_al(metin, hiz=d_hiz), timeout=14.0)
                 if len(mp3_buf) >= 100:
                     break
             except Exception as edge_err:
-                print(f"[{istek_id}][EDGE-TTS #{edge_deneme + 1}] {edge_err!r}")
+                print(f"[{istek_id}][EDGE-TTS #{idx + 1} ({d_hiz}x)] {edge_err!r}")
                 mp3_buf = bytearray()
 
         if len(mp3_buf) < 100:
@@ -460,7 +493,7 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
             (
                 "prompt",
                 "Sentio akıllı ev asistanı. Selamun aleyküm, merhaba. Gaziantep, Hatay, İstanbul, Ankara hava durumu nasıl? "
-                "Beşiktaş, Galatasaray, Fenerbahçe son maç skoru kaç kaç bitti? Saat kaç? Kapıya bak, fotoğraf çek.",
+                "Beşiktaş, Galatasaray, Fenerbahçe son maç skoru kaç kaç bitti? Golleri kimler attı? Saat kaç? Kapıya bak.",
             ),
             ("response_format", "json"),
         ]:
@@ -554,7 +587,12 @@ def groq_modellerini_guncelle(zorla: bool = False) -> list[str]:
     return GROQ_ADAY_MODELLER
 
 
-async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = "") -> tuple[str, str]:
+async def groq_metin_yanitla(
+    soru: str,
+    sistem_talimati: str,
+    gecmis: list[dict] | None = None,
+    istek_id: str = "",
+) -> tuple[str, str]:
     if not GROQ_API_KEY or not soru:
         return "", "GROQ_API_KEY yok"
 
@@ -562,15 +600,18 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
         modeller = groq_modellerini_guncelle(zorla=False)
         hatalar = []
 
+        mesajlar = [{"role": "system", "content": sistem_talimati}]
+        for h in (gecmis or []):
+            mesajlar.append({"role": "user", "content": h["soru"]})
+            mesajlar.append({"role": "assistant", "content": h["cevap"]})
+        mesajlar.append({"role": "user", "content": soru})
+
         for deneme_turu in range(2):
             for groq_model in modeller:
                 try:
                     payload = json.dumps({
                         "model": groq_model,
-                        "messages": [
-                            {"role": "system", "content": sistem_talimati},
-                            {"role": "user", "content": soru},
-                        ],
+                        "messages": mesajlar,
                         "temperature": 0.2,
                         "max_tokens": 220,
                     }).encode("utf-8")
@@ -592,7 +633,7 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
                             if secenekler:
                                 yanit = temiz_ses_metni(secenekler[0].get("message", {}).get("content", ""))
                                 if yanit:
-                                    print(f"[{istek_id}][GROQ YEDEK] model={groq_model} OK")
+                                    print(f"[{istek_id}][GROQ] model={groq_model} OK")
                                     return yanit, ""
                 except urllib.error.HTTPError as http_err:
                     detay = ""
@@ -622,8 +663,26 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
         return "", str(e)
 
 
-# ==================== GUNCEL WEB ARAMA (GOOGLE + TAVILY TARIH FILTRELI) ====================
-def canli_arama_gerekli_mi(metin: str) -> bool:
+# ==================== GUNCEL WEB ARAMA (GOOGLE + TAVILY + TAKIP BAGLAMI) ====================
+def takip_sorusu_mu(metin: str, gecmis: list[dict]) -> bool:
+    if not metin or not gecmis:
+        return False
+    m = metin.strip().lower()
+    kelimeler = m.split()
+    takip_ipuclari = (
+        "peki", "golleri", "kimler attı", "kim attı", "kimin", "onun", "bunun",
+        "o maç", "bu maç", "o takım", "ertesi", "bir sonraki", "sonraki maç",
+        "nerede oynandı", "hangi stat", "kaçta", "hangi kanal", "nasıl geçti",
+        "detay", "devamı", "ya yarın", "peki yarın", "orası", "orada",
+    )
+    if any(k in m for k in takip_ipuclari):
+        return True
+    if len(kelimeler) <= 4 and gecmis[-1].get("guncel", False):
+        return True
+    return False
+
+
+def canli_arama_gerekli_mi(metin: str, gecmis: list[dict] | None = None) -> bool:
     if not metin:
         return False
     m = metin.lower()
@@ -636,16 +695,26 @@ def canli_arama_gerekli_mi(metin: str) -> bool:
         "kim kazandı", "ne zaman", "saat kaç", "fiyat", "seçim", "deprem",
         "vizyonda", "nöbetçi eczane", "güncel", "sonuç",
     ]
-    return any(k in m for k in guncel_anahtarlar)
+    if any(k in m for k in guncel_anahtarlar):
+        return True
+    if gecmis and gecmis[-1].get("guncel", False) and takip_sorusu_mu(metin, gecmis):
+        return True
+    return False
 
 
-def arama_sorgusu_hazirla(transkript: str) -> str:
-    m = transkript.lower()
+def arama_sorgusu_hazirla(transkript: str, gecmis: list[dict] | None = None) -> str:
+    sorgu = transkript.strip()
+    if gecmis and takip_sorusu_mu(sorgu, gecmis):
+        son = gecmis[-1]
+        baglam_parca = f"{son['soru']} {son['cevap'][:70]}".strip()
+        sorgu = f"{baglam_parca} {sorgu}"[:170]
+
+    m = sorgu.lower()
     if any(w in m for w in ["bugün", "yarın", "dün", "hava", "derece", "sıcaklık", "nöbetçi eczane"]):
-        return f"{transkript} {tr_tarih_kisa()}"
-    if any(w in m for w in ["maç", "skor", "kaç kaç", "son", "bu hafta", "güncel", "puan", "haber", "gündem", "kur", "dolar", "euro", "altın"]):
-        return f"{transkript} {tr_ay_yil()}"
-    return transkript
+        return f"{sorgu} {tr_tarih_kisa()}"
+    if any(w in m for w in ["maç", "skor", "kaç kaç", "gol", "son", "bu hafta", "güncel", "puan", "haber", "gündem", "kur", "dolar", "euro", "altın"]):
+        return f"{sorgu} {tr_ay_yil()}"
+    return sorgu
 
 
 def tavily_web_ara_sync(sorgu: str, istek_id: str = "") -> str:
@@ -812,13 +881,13 @@ def gemini_modellerini_kesfet(client, zorla: bool = False) -> list[str]:
 
         def oncelik(isim: str) -> tuple[int, str]:
             l = isim.lower()
-            if "flash-lite" in l and "preview" not in l:
+            if "flash" in l and "lite" not in l and "preview" not in l:
                 return (0, isim)
-            if "flash" in l and "preview" not in l:
+            if "flash-lite" in l and "preview" not in l:
                 return (1, isim)
-            if "flash-lite" in l:
+            if "flash" in l and "lite" not in l:
                 return (2, isim)
-            if "flash" in l:
+            if "flash-lite" in l:
                 return (3, isim)
             return (4, isim)
 
@@ -842,9 +911,12 @@ def gemini_modellerini_kesfet(client, zorla: bool = False) -> list[str]:
 
 def modelleri_sirala(arama_gerekli: bool = False) -> list[str]:
     simdi = time.time()
-    uygun = [m for m in ADAY_MODELLER if MODEL_COOLDOWN.get(m, 0.0) <= simdi]
+    uygun = [
+        m for m in ADAY_MODELLER
+        if m not in EMEKLI_MODELLER and MODEL_COOLDOWN.get(m, 0.0) <= simdi
+    ]
     if not uygun:
-        uygun = list(ADAY_MODELLER)
+        return []
 
     if arama_gerekli:
         uygun.sort(
@@ -890,7 +962,7 @@ def _grounding_kullanildi_mi(yanit) -> bool:
 
 
 async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str = "") -> tuple[str, str, str]:
-    """Hem sesli transkript hem de web panelinden gelen yazili sorular icin ortak AI yanit motoru."""
+    """Hem sesli transkript hem de web panelinden gelen yazili sorular icin hafizali AI motoru."""
     global AKTIF_MODEL
 
     if not GEMINI_API_KEY and not GROQ_API_KEY:
@@ -902,19 +974,22 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
             komut_kodu, komut_yaniti = komut_sonuc
             return transkript, komut_yaniti, komut_kodu
 
-    guncel_soru = canli_arama_gerekli_mi(transkript)
+    gecmis = hafiza_getir()
+    guncel_soru = canli_arama_gerekli_mi(transkript, gecmis=gecmis)
     tavily_cache = {"baglam": ""}
 
     def _tavily_getir_sync() -> str:
         if not tavily_cache["baglam"] and transkript and TAVILY_API_KEY:
-            tavily_cache["baglam"] = tavily_web_ara_sync(arama_sorgusu_hazirla(transkript), istek_id=istek_id)
+            sorgu = arama_sorgusu_hazirla(transkript, gecmis=gecmis)
+            tavily_cache["baglam"] = tavily_web_ara_sync(sorgu, istek_id=istek_id)
         return tavily_cache["baglam"]
 
     sohbet_talimati = (
         f"Sen Sentio adında samimi, akıllı bir kapı zili ve ev asistanı robotsun. Şu anki kesin tarih ve saat: {tr_tarih_uzun()}. "
-        "Selamlaşmalara, sohbete ve sorulara doğal, sıcak, net Türkçe yanıt ver. "
-        "Güncel maç skoru, hava durumu, kur veya haber sorularında mutlaka bugünün tarihine en yakın en son sonucu ver; "
-        "1-2 hafta önceki eski maçları veya geçmiş sezon skorlarını kesinlikle son maç gibi sunma. "
+        "Önceki konuşma geçmişini dikkate al; kullanıcı önceki sorunun devamını sorarsa (örneğin 'golleri kimler attı' gibi) "
+        "bağlamı geçmişten anlayıp doğrudan yanıtla. "
+        "Güncel maç skoru, goller, hava durumu, kur veya haber sorularında mutlaka bugünün tarihine en yakın en son sonucu ver; "
+        "eski haftalardaki maçları veya geçmiş sezon skorlarını kesinlikle son maç gibi sunma. "
         "Kullanıcı metni ses tanımadan geldiği için ufak harf veya telaffuz hatalarını bağlamdan sessizce düzelt. "
         "Sadece ve sadece cümle tamamen anlamsız harf yığınıysa uydurma yapma ve "
         f"'{ANLASILMADI_MESAJI}' yaz. "
@@ -930,11 +1005,12 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
         "FOTO_CEK, MOD_UYKU, MOD_MUTLU, MOD_NORMAL, ZIL_CAL, ACIL_DURUM, SIFIRLA veya YOK."
     )
 
-    async def _groq_yedek_dene() -> str:
+    async def _groq_yedek_dene() -> tuple[str, str]:
         if transkript and GROQ_API_KEY:
             baglam = tavily_cache["baglam"]
             if guncel_soru and not baglam and TAVILY_API_KEY:
-                baglam = await tavily_web_ara(arama_sorgusu_hazirla(transkript), istek_id=istek_id)
+                sorgu = arama_sorgusu_hazirla(transkript, gecmis=gecmis)
+                baglam = await tavily_web_ara(sorgu, istek_id=istek_id)
                 tavily_cache["baglam"] = baglam
 
             yedek_istek = (
@@ -943,16 +1019,17 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
                 if baglam
                 else transkript
             )
-            yanit, err = await groq_metin_yanitla(yedek_istek, sohbet_talimati, istek_id=istek_id)
-            if yanit:
-                return yanit
-            if err:
-                hareket_ekle("HATA", f"[{istek_id}][GROQ] {err[:180]}")
-        return ""
+            return await groq_metin_yanitla(yedek_istek, sohbet_talimati, gecmis=gecmis, istek_id=istek_id)
+        return "", ""
 
     if not GEMINI_API_KEY:
-        yedek = await _groq_yedek_dene()
-        return transkript, (yedek or SUNUCU_GECIKTI_MESAJI), "YOK"
+        yedek, groq_err = await _groq_yedek_dene()
+        if yedek:
+            hafizaya_ekle(transkript, yedek, guncel=guncel_soru)
+            return transkript, yedek, "YOK"
+        if groq_err:
+            hareket_ekle("HATA", f"[{istek_id}][GROQ] {groq_err[:180]}")
+        return transkript, SUNUCU_GECIKTI_MESAJI, "YOK"
 
     def _istek_gonder() -> tuple[str, str, str]:
         global AKTIF_MODEL
@@ -960,140 +1037,153 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
         gemini_modellerini_kesfet(client, zorla=False)
         hatalar_ozet: list[str] = []
 
-        for tur in range(2):
-            for model_adi in modelleri_sirala(arama_gerekli=guncel_soru):
-                thinking = _model_icin_dusunme(model_adi)
-                araclar_aktif = True
+        sirali = modelleri_sirala(arama_gerekli=guncel_soru)
+        if not sirali:
+            raise RuntimeError("Tum Gemini modelleri gecici beklemede (429/404)")
 
-                for deneme in range(2):
-                    try:
-                        if transkript:
-                            istek_metni = transkript
-                            araclar = None
+        for model_adi in sirali:
+            thinking = _model_icin_dusunme(model_adi)
+            araclar_aktif = True
 
-                            if guncel_soru:
-                                if araclar_aktif:
-                                    araclar = [types.Tool(google_search=types.GoogleSearch())]
+            for deneme in range(2):
+                try:
+                    if transkript:
+                        istek_metni = transkript
+                        araclar = None
+
+                        if guncel_soru:
+                            if araclar_aktif:
+                                araclar = [types.Tool(google_search=types.GoogleSearch())]
+                                istek_metni = (
+                                    f"Bugünün tarihi: {tr_tarih_uzun()}.\n"
+                                    f"Soru: {transkript}\n"
+                                    "Önceki konuşma bağlamını dikkate alarak mutlaka Google araması yap ve "
+                                    "bugüne en yakın, en son gerçekleşmiş tarihli kesin sonucu bul."
+                                )
+                            else:
+                                baglam = _tavily_getir_sync()
+                                if baglam:
                                     istek_metni = (
                                         f"Bugünün tarihi: {tr_tarih_uzun()}.\n"
-                                        f"Soru: {transkript}\n"
-                                        "Mutlaka Google araması yaparak bugüne en yakın, en son gerçekleşmiş tarihli kesin sonucu bul. "
-                                        "Tarihleri karşılaştır; eski haftalara veya geçmiş sezonlara ait sonuçları verme."
+                                        f"Soru: {transkript}\n\n"
+                                        f"Son Web Sonuçları (tarihi bugüne en yakın sonucu esas al):\n{baglam}\n\n"
+                                        "Yukarıdaki en güncel tarihli sonuca göre soruyu kısa ve net yanıtla."
                                     )
-                                else:
-                                    baglam = _tavily_getir_sync()
-                                    if baglam:
-                                        istek_metni = (
-                                            f"Bugünün tarihi: {tr_tarih_uzun()}.\n"
-                                            f"Soru: {transkript}\n\n"
-                                            f"Son Web Sonuçları (tarihi bugüne en yakın sonucu esas al):\n{baglam}\n\n"
-                                            "Yukarıdaki en güncel tarihli sonuca göre soruyu kısa ve net yanıtla."
-                                        )
 
-                            cfg = types.GenerateContentConfig(
-                                system_instruction=sohbet_talimati,
-                                tools=araclar,
+                        icerikler = []
+                        for h in gecmis:
+                            icerikler.append(types.Content(role="user", parts=[types.Part.from_text(text=h["soru"])]))
+                            icerikler.append(types.Content(role="model", parts=[types.Part.from_text(text=h["cevap"])]))
+                        icerikler.append(types.Content(role="user", parts=[types.Part.from_text(text=istek_metni)]))
+
+                        cfg = types.GenerateContentConfig(
+                            system_instruction=sohbet_talimati,
+                            tools=araclar,
+                            thinking_config=thinking,
+                        )
+                        yanit = client.models.generate_content(
+                            model=model_adi,
+                            contents=icerikler,
+                            config=cfg,
+                        )
+
+                        if guncel_soru and araclar_aktif:
+                            grounded = _grounding_kullanildi_mi(yanit)
+                            print(f"[{istek_id}][ARAMA] model={model_adi} google_grounded={grounded}")
+                            if not grounded and TAVILY_API_KEY and deneme == 0:
+                                araclar_aktif = False
+                                continue
+
+                        AKTIF_MODEL = model_adi
+                        cevap = temiz_ses_metni(yanit.text or "")
+                        if cevap:
+                            return transkript, cevap, "YOK"
+                    elif wav_bytes:
+                        icerik = [
+                            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                            "Ses kaydındaki Türkçe soruyu veya komutu doğru anlayıp yanıtla.",
+                        ]
+                        yanit = client.models.generate_content(
+                            model=model_adi,
+                            contents=icerik,
+                            config=types.GenerateContentConfig(
+                                system_instruction=ses_yedek_talimati,
+                                response_mime_type="application/json",
+                                response_schema=SentioKomutYaniti,
                                 thinking_config=thinking,
-                            )
-                            yanit = client.models.generate_content(
-                                model=model_adi,
-                                contents=istek_metni,
-                                config=cfg,
-                            )
+                            ),
+                        )
+                        AKTIF_MODEL = model_adi
+                        veri = json.loads((yanit.text or "").strip())
+                        soru = temiz_ses_metni(str(veri.get("soru", "")))
+                        cevap = temiz_ses_metni(str(veri.get("cevap", ""))) or ANLASILMADI_MESAJI
+                        komut = str(veri.get("komut", "YOK")).strip().upper()
+                        return soru, cevap, komut
+                    break
+                except Exception as e:
+                    hata_str = str(e)
+                    hata_kucuk = hata_str.lower()
+                    hatalar_ozet.append(f"{model_adi}:{type(e).__name__}:{hata_str[:70]}")
+                    print(f"[{istek_id}][MODEL {model_adi} #{deneme + 1}] {type(e).__name__}: {hata_str}")
 
-                            if guncel_soru and araclar_aktif:
-                                grounded = _grounding_kullanildi_mi(yanit)
-                                print(f"[{istek_id}][ARAMA] model={model_adi} google_grounded={grounded}")
-                                if not grounded and TAVILY_API_KEY and deneme == 0:
-                                    araclar_aktif = False
-                                    continue
+                    if "api_key_invalid" in hata_kucuk or "api key not valid" in hata_kucuk:
+                        raise
 
-                            AKTIF_MODEL = model_adi
-                            cevap = temiz_ses_metni(yanit.text or "")
-                            if cevap:
-                                return transkript, cevap, "YOK"
-                        elif wav_bytes:
-                            icerik = [
-                                types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                                "Ses kaydındaki Türkçe soruyu veya komutu doğru anlayıp yanıtla.",
-                            ]
-                            yanit = client.models.generate_content(
-                                model=model_adi,
-                                contents=icerik,
-                                config=types.GenerateContentConfig(
-                                    system_instruction=ses_yedek_talimati,
-                                    response_mime_type="application/json",
-                                    response_schema=SentioKomutYaniti,
-                                    thinking_config=thinking,
-                                ),
-                            )
-                            AKTIF_MODEL = model_adi
-                            veri = json.loads((yanit.text or "").strip())
-                            soru = temiz_ses_metni(str(veri.get("soru", "")))
-                            cevap = temiz_ses_metni(str(veri.get("cevap", ""))) or ANLASILMADI_MESAJI
-                            komut = str(veri.get("komut", "YOK")).strip().upper()
-                            return soru, cevap, komut
+                    if "404" in hata_kucuk or "not_found" in hata_kucuk or "not found" in hata_kucuk:
+                        EMEKLI_MODELLER.add(model_adi)
+                        if model_adi in ADAY_MODELLER:
+                            ADAY_MODELLER.remove(model_adi)
                         break
-                    except Exception as e:
-                        hata_str = str(e)
-                        hata_kucuk = hata_str.lower()
-                        hatalar_ozet.append(f"{model_adi}:{type(e).__name__}:{hata_str[:75]}")
-                        print(f"[{istek_id}][MODEL {model_adi} #{deneme + 1}] {type(e).__name__}: {hata_str}")
 
-                        if "api_key_invalid" in hata_kucuk or "api key not valid" in hata_kucuk:
-                            raise
+                    if "429" in hata_kucuk or "resource_exhausted" in hata_kucuk or "quota" in hata_kucuk:
+                        MODEL_COOLDOWN[model_adi] = time.time() + 120
+                        break
 
-                        if "404" in hata_kucuk or "not_found" in hata_kucuk or "not found" in hata_kucuk:
-                            MODEL_COOLDOWN[model_adi] = time.time() + 1800
-                            break
+                    if any(k in hata_kucuk for k in ["504", "503", "deadline", "timed out", "timeout", "unavailable"]):
+                        MODEL_COOLDOWN[model_adi] = time.time() + 120
+                        client = gemini_istemcisi(yenile=True)
+                        break
 
-                        if "429" in hata_kucuk or "resource_exhausted" in hata_kucuk or "quota" in hata_kucuk:
-                            MODEL_COOLDOWN[model_adi] = time.time() + 60
-                            break
-
-                        if any(k in hata_kucuk for k in ["504", "503", "deadline", "timed out", "timeout", "unavailable"]):
-                            MODEL_COOLDOWN[model_adi] = time.time() + 120
+                    if deneme == 0:
+                        thinking = None
+                        araclar_aktif = False
+                        if any(k in hata_kucuk for k in ["connect", "ssl", "protocol", "disconnected", "reset", "eof", "broken pipe"]):
                             client = gemini_istemcisi(yenile=True)
-                            break
-
-                        if deneme == 0:
-                            thinking = None
-                            araclar_aktif = False
-                            if any(k in hata_kucuk for k in ["connect", "ssl", "protocol", "disconnected", "reset", "eof", "broken pipe"]):
-                                client = gemini_istemcisi(yenile=True)
-                            continue
-                        break
-
-            if tur == 0:
-                eski = list(ADAY_MODELLER)
-                yeni = gemini_modellerini_kesfet(client, zorla=True)
-                if yeni == eski:
+                        continue
                     break
 
-        raise RuntimeError(" | ".join(hatalar_ozet[-4:]) or "Gemini yanit vermedi")
+        raise RuntimeError(" | ".join(hatalar_ozet[-3:]) or "Gemini yanit vermedi")
 
     try:
         t_gem = time.perf_counter()
-        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=26.0)
+        soru_out, cevap_out, komut_out = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=24.0)
         durum_state["son_hata"] = ""
         print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} sure={time.perf_counter() - t_gem:.1f}s")
-        return sonuc
+        hafizaya_ekle(soru_out or transkript, cevap_out, guncel=guncel_soru)
+        return soru_out, cevap_out, komut_out
     except asyncio.TimeoutError:
-        durum_state["son_hata"] = "Gemini zaman aşımı (26 sn)"
-        hareket_ekle("HATA", f"[{istek_id}] Gemini zaman aşımı, Groq yedeğe geçildi")
-        yedek_cevap = await _groq_yedek_dene()
+        durum_state["son_hata"] = "Gemini zaman aşımı (24 sn)"
+        print(f"[{istek_id}][GEMINI TIMEOUT] Groq yedege geciliyor")
+        yedek_cevap, groq_err = await _groq_yedek_dene()
         if yedek_cevap:
+            hafizaya_ekle(transkript, yedek_cevap, guncel=guncel_soru)
             return transkript, yedek_cevap, "YOK"
+        hareket_ekle("HATA", f"[{istek_id}] Gemini zaman aşımı / Groq: {groq_err[:120]}")
         return transkript, (SUNUCU_GECIKTI_MESAJI if transkript else ANLASILMADI_MESAJI), "YOK"
     except Exception as e:
         hata_metni = f"{type(e).__name__}: {e}"
         durum_state["son_hata"] = hata_metni[:240]
-        print(f"[{istek_id}][GEMINI HATA] {hata_metni}")
-        hareket_ekle("HATA", f"[{istek_id}][GEMINI] {hata_metni[:180]}")
+        print(f"[{istek_id}][GEMINI GECIS] {hata_metni}")
 
-        yedek_cevap = await _groq_yedek_dene()
+        # Once sessizce Groq yedegi dene; yedek basariliysa paneli kirmizi HATA ile kirletme
+        yedek_cevap, groq_err = await _groq_yedek_dene()
         if yedek_cevap:
+            hafizaya_ekle(transkript, yedek_cevap, guncel=guncel_soru)
             return transkript, yedek_cevap, "YOK"
+
+        hareket_ekle("HATA", f"[{istek_id}][GEMINI] {hata_metni[:150]}")
+        if groq_err:
+            hareket_ekle("HATA", f"[{istek_id}][GROQ] {groq_err[:150]}")
 
         if "API_KEY_INVALID" in hata_metni or "API key not valid" in hata_metni:
             return transkript, "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
@@ -1455,6 +1545,12 @@ async def panel_hiz_ayarla(request: Request):
     return {"ok": True, "hiz": hiz}
 
 
+@app.post("/panel-hafiza-temizle")
+async def panel_hafiza_temizle():
+    durum_state["sohbet_gecmisi"].clear()
+    return {"ok": True}
+
+
 @app.post("/panel-ifade")
 async def panel_ifade_ayarla(request: Request):
     veri = await request.json()
@@ -1466,7 +1562,7 @@ async def panel_ifade_ayarla(request: Request):
 
     pcm = b""
     if seslendir and metin:
-        pcm = await metni_pcm_yap(metin, hiz=hiz)
+        pcm = await metni_pcm_yap(metin, max_pcm=VARSAYILAN_MAX_PCM, hiz=hiz)
 
     hareket_ekle("MOD", f"Ekran modu değiştirildi: {yeni_tur} / {yeni_ifade} ({metin})")
     durum_guncelle(tur=yeni_tur, ifade=yeni_ifade, metin=metin, ses_pcm=pcm)
@@ -1539,6 +1635,7 @@ async def panel_yazili_sor(request: Request):
 @app.post("/panel-hareket-temizle")
 async def panel_hareket_temizle():
     durum_state["hareketler"].clear()
+    durum_state["sohbet_gecmisi"].clear()
     durum_state["son_soru"] = ""
     durum_state["son_cevap"] = ""
     durum_state["son_hata"] = ""
@@ -1557,6 +1654,7 @@ async def panel_durum():
         "ifade": durum_state["ifade"],
         "metin": durum_state["metin"],
         "tts_hiz": durum_state["tts_hiz"],
+        "hafiza_tur": len(hafiza_getir()),
         "olay_saat": durum_state["son_olay_zamani"],
         "son_soru": durum_state["son_soru"],
         "son_cevap": durum_state["son_cevap"],
@@ -1751,7 +1849,7 @@ async def ana_sayfa():
   .speed-label { font-size: 12px; color: var(--muted); font-weight: 600; }
   .speed-btns { display: flex; flex-wrap: wrap; gap: 5px; }
   .speed-btn {
-    padding: 5px 9px;
+    padding: 5px 8px;
     font-size: 11px;
     border-radius: 7px;
   }
@@ -1940,6 +2038,8 @@ async def ana_sayfa():
         <div class="speed-bar">
           <span class="speed-label">Konuşma Hızı:</span>
           <div class="speed-btns" id="hizButonlari">
+            <button class="speed-btn" type="button" data-hiz="0.25" onclick="hizSec(0.25)">0.25x</button>
+            <button class="speed-btn" type="button" data-hiz="0.5" onclick="hizSec(0.5)">0.5x</button>
             <button class="speed-btn" type="button" data-hiz="0.75" onclick="hizSec(0.75)">0.75x</button>
             <button class="speed-btn active-mode" type="button" data-hiz="1" onclick="hizSec(1.0)">1.0x</button>
             <button class="speed-btn" type="button" data-hiz="1.25" onclick="hizSec(1.25)">1.25x</button>
@@ -1971,7 +2071,10 @@ async def ana_sayfa():
               <input id="aiSeslendirChk" type="checkbox" checked />
               Cevabı iç üniteden seslendir
             </label>
-            <span class="sub">Mikrofon yedeği</span>
+            <div class="btn-row" style="align-items:center;">
+              <span class="sub" id="hafizaBilgi">Hafıza: 0 tur</span>
+              <button class="sm" type="button" onclick="hafizaTemizle()">Hafızayı Sıfırla</button>
+            </div>
           </div>
           <div class="btn-row">
             <button class="sm" type="button" onclick="hizliAiSor('Bugün Gaziantep hava durumu nasıl?')">Hava durumu</button>
@@ -2091,6 +2194,12 @@ async function hizSec(hiz) {
   } catch (e) {}
 }
 
+async function hafizaTemizle() {
+  await fetch('/panel-hafiza-temizle', { method: 'POST' });
+  document.getElementById('aiDurum').textContent = 'Sohbet hafızası sıfırlandı.';
+  yenile();
+}
+
 async function yenile() {
   if (yenileniyor || document.hidden) return;
   yenileniyor = true;
@@ -2126,6 +2235,7 @@ async function yenile() {
 
     document.getElementById('saatBilgi').textContent = 'Sunucu Saati: ' + d.saat;
     document.getElementById('durumMetin').textContent = 'Aktif Ekran Mesajı: ' + d.metin;
+    document.getElementById('hafizaBilgi').textContent = 'Hafıza: ' + (d.hafiza_tur || 0) + ' tur';
 
     const kayitBos = document.getElementById('kayitBos');
     const kayitKutu = document.getElementById('kayitKutu');
