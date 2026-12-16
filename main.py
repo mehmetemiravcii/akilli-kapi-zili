@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import json
 import os
@@ -179,21 +180,37 @@ def yeni_soru_icin_temizle(istek_id: str):
     durum_state["son_yanit_metin"] = ""
 
 
-# ==================== SIFIR YUKSELTME / HAM GECIS SES MOTORU ====================
+# ==================== SES ISLEME (ESP32 HAM + TARAYICI MIKROFON) ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """Ses yukseltme, filtre ve kirpma kapali: sadece DC kaymasini alip ham kaydi 1.0x gecirir."""
+    """ESP32 icin sifir yukseltme / ham gecis: sadece DC kaymasini alir."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
-
     samples = np.frombuffer(pcm_bytes[:n], dtype="<i2").astype(np.float32)
     samples -= float(np.mean(samples))
-
     rms = float(np.sqrt(np.mean(samples * samples)))
     if rms < 8.0:
         return b"", rms
-
     return np.clip(samples, -32767.0, 32767.0).astype("<i2").tobytes(), rms
+
+
+def tarayici_pcm_hazirla(pcm_bytes: bytes) -> tuple[bytes, float]:
+    """PC/Telefon mikrofonundan gelen 16kHz PCM sesi DC temizleyip dengeli seviyeye ceker."""
+    n = len(pcm_bytes) & ~1
+    if n < 1600:
+        return b"", 0.0
+    samples = np.frombuffer(pcm_bytes[:n], dtype="<i2").astype(np.float32)
+    samples -= float(np.mean(samples))
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    peak = float(np.max(np.abs(samples)))
+    if rms < 18.0 or peak < 120.0:
+        return b"", rms
+    ref = float(np.percentile(np.abs(samples), 99.5))
+    if ref > 50.0:
+        kazanc = min(4.0, 23000.0 / ref)
+        if kazanc > 1.05 or kazanc < 0.95:
+            samples = np.clip(samples * kazanc, -32767.0, 32767.0)
+    return samples.astype("<i2").tobytes(), rms
 
 
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -297,7 +314,7 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "", hiz: f
         return b""
 
 
-# ==================== GROQ WHISPER (GUVEN KONTROLLU) + GEMINI STT ====================
+# ==================== GROQ WHISPER + GEMINI STT ====================
 WHISPER_HAYALETLER = (
     "altyazı",
     "izlediğiniz için teşekkür",
@@ -329,12 +346,7 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool,
         body.extend(f"--{boundary}".encode() + crlf)
         body.extend(b'Content-Disposition: form-data; name="file"; filename="soru.wav"' + crlf)
         body.extend(b"Content-Type: audio/wav" + crlf + crlf + wav_bytes + crlf)
-        for k, v in [
-            ("model", model_adi),
-            ("language", "tr"),
-            ("temperature", "0"),
-            ("response_format", "verbose_json"),
-        ]:
+        for k, v in [("model", model_adi), ("language", "tr"), ("temperature", "0"), ("response_format", "verbose_json")]:
             body.extend(f"--{boundary}".encode() + crlf)
             body.extend(f'Content-Disposition: form-data; name="{k}"'.encode() + crlf + crlf)
             body.extend(v.encode("utf-8") + crlf)
@@ -409,6 +421,16 @@ async def gemini_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
         return await asyncio.wait_for(asyncio.to_thread(_run), timeout=14.0)
     except Exception:
         return ""
+
+
+async def sesi_metne_cevir(wav_bytes: bytes, ham_wav: bytes = b"", istek_id: str = "") -> tuple[str, bool]:
+    transkript, stt_ok, dusuk_guven = await groq_ses_coz(wav_bytes, istek_id=istek_id)
+    if (dusuk_guven or not transkript) and GEMINI_API_KEY:
+        gem_metin = await gemini_ses_coz(wav_bytes or ham_wav, istek_id=istek_id)
+        if gem_metin:
+            transkript = gem_metin
+            stt_ok = True
+    return transkript, stt_ok
 
 
 def _groq_modellerini_getir(zorla: bool = False) -> list[str]:
@@ -902,15 +924,8 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
 
 async def gemini_sesli_yanitla(temiz_wav: bytes, ham_wav: bytes = b"", istek_id: str = "") -> tuple[str, str, str]:
     t_stt = time.perf_counter()
-    transkript, stt_ok, dusuk_guven = await groq_ses_coz(temiz_wav, istek_id=istek_id)
-
-    if (dusuk_guven or not transkript) and GEMINI_API_KEY:
-        gem_metin = await gemini_ses_coz(temiz_wav or ham_wav, istek_id=istek_id)
-        if gem_metin:
-            transkript = gem_metin
-            stt_ok = True
-
-    print(f"[{istek_id}][STT] ok={stt_ok} dusuk={dusuk_guven} transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
+    transkript, stt_ok = await sesi_metne_cevir(temiz_wav, ham_wav=ham_wav, istek_id=istek_id)
+    print(f"[{istek_id}][STT] ok={stt_ok} transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
     if stt_ok and not transkript:
         return "", ANLASILMADI_MESAJI, "YOK"
     return await ai_yanit_uret(transkript, wav_bytes=(temiz_wav or ham_wav), istek_id=istek_id)
@@ -1042,8 +1057,6 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     ham_sure = (len(ham_duzgun) // 2) / float(sr)
 
     temiz_pcm, rms = await asyncio.to_thread(pcm_on_isle, ham_duzgun, sr)
-    print(f"[{istek_id}][AUDIO-RAW] bayt={len(temiz_pcm)} rms={rms:.1f}")
-
     durum_state["son_kayit_ham_wav"] = ham_wav
     durum_state["son_kayit_saat"] = tr_tam_zaman()
     durum_state["son_kayit_bilgi"] = f"{ham_sure:.1f} sn | {sr} Hz | RMS: {rms:.0f} | {len(ham_duzgun) // 1024} KB"
@@ -1176,6 +1189,43 @@ async def panel_mesaj_gonder(request: Request):
     return {"ok": True, "ses_bayt": len(pcm), "hiz": hiz}
 
 
+@app.post("/panel-sesli-duyuru")
+async def panel_sesli_duyuru(
+    request: Request,
+    mod: str = "direkt",
+    hiz: float | None = None,
+    x_sample_rate: int = Header(default=16000),
+):
+    istek_id = uuid.uuid4().hex[:8]
+    ham_pcm = await request.body()
+    sr = x_sample_rate if 8000 <= x_sample_rate <= 48000 else 16000
+    aktif_hiz = hiz_degerini_sinirla(durum_state["tts_hiz"] if hiz is None else hiz)
+    durum_state["tts_hiz"] = aktif_hiz
+
+    temiz_pcm, rms = await asyncio.to_thread(tarayici_pcm_hazirla, ham_pcm)
+    if not temiz_pcm:
+        return JSONResponse({"ok": False, "hata": "Ses çok kısık veya boş geldi, tekrar dene."}, status_code=400)
+
+    if mod == "direkt":
+        sinir = VARSAYILAN_MAX_PCM & ~1
+        if len(temiz_pcm) > sinir:
+            temiz_pcm = temiz_pcm[:sinir]
+        sure = (len(temiz_pcm) // 2) / float(sr)
+        hareket_ekle("DUYURU", f"Canlı mikrofon duyurusu (İnterkom, {sure:.1f} sn)")
+        durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Canli Sesli Duyuru", ses_pcm=temiz_pcm)
+        return {"ok": True, "mod": "direkt", "mesaj": f"Sesin iç ünite hoparlörüne gönderildi ({sure:.1f} sn).", "ses_bayt": len(temiz_pcm)}
+
+    wav_veri = pcm_to_wav(temiz_pcm, sr)
+    metin, _ = await sesi_metne_cevir(wav_veri, ham_wav=wav_veri, istek_id=istek_id)
+    if not metin:
+        return JSONResponse({"ok": False, "hata": "Konuşma anlaşılamadı, tekrar söyle."}, status_code=400)
+
+    pcm = await metni_pcm_yap(metin, max_pcm=VARSAYILAN_MAX_PCM, istek_id=istek_id, hiz=aktif_hiz)
+    hareket_ekle("DUYURU", f'Mikrofon duyurusu ({aktif_hiz:g}x): "{metin}"')
+    durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=metin, ses_pcm=pcm)
+    return {"ok": True, "mod": "tts", "metin": metin, "mesaj": f'Sentio duyurdu: "{metin}"', "ses_bayt": len(pcm)}
+
+
 @app.post("/panel-yazili-sor")
 async def panel_yazili_sor(request: Request):
     veri = await request.json()
@@ -1183,6 +1233,7 @@ async def panel_yazili_sor(request: Request):
     if not soru:
         return JSONResponse({"ok": False, "hata": "Boş soru"}, status_code=400)
     seslendir = bool(veri.get("seslendir", True))
+    tarayici_cal = bool(veri.get("tarayici_cal", False))
     hiz = hiz_degerini_sinirla(veri.get("hiz", durum_state["tts_hiz"]))
     durum_state["tts_hiz"] = hiz
     istek_id = uuid.uuid4().hex[:8]
@@ -1190,7 +1241,7 @@ async def panel_yazili_sor(request: Request):
 
     soru_sonuc, cevap, komut = await ai_yanit_uret(soru, wav_bytes=b"", istek_id=istek_id)
     cevap = cevabi_sigdir(cevap, VARSAYILAN_MAX_PCM, hiz=hiz)
-    pcm = await metni_pcm_yap(cevap, max_pcm=VARSAYILAN_MAX_PCM, istek_id=istek_id, hiz=hiz) if (seslendir and cevap) else b""
+    pcm = await metni_pcm_yap(cevap, max_pcm=VARSAYILAN_MAX_PCM, istek_id=istek_id, hiz=hiz) if ((seslendir or tarayici_cal) and cevap) else b""
 
     durum_state["son_soru"] = soru_sonuc or soru
     durum_state["son_cevap"] = cevap
@@ -1199,13 +1250,74 @@ async def panel_yazili_sor(request: Request):
     if komut and komut != "YOK":
         komutu_uygula(komut)
         hareket_ekle("AI", f"[{istek_id}][{komut}] {cevap}")
-        if pcm:
+        if seslendir and pcm:
             durum_guncelle(ses_pcm=pcm)
     else:
         hareket_ekle("AI", f"[{istek_id}] {cevap}")
         durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=cevap, ses_pcm=(pcm if seslendir else None))
 
-    return {"ok": True, "request_id": istek_id, "soru": soru, "cevap": cevap, "komut": komut, "hiz": hiz, "ses_bayt": len(pcm)}
+    audio_b64 = base64.b64encode(pcm_to_wav(pcm, TTS_SAMPLE_RATE)).decode("ascii") if (tarayici_cal and pcm) else ""
+    return {"ok": True, "request_id": istek_id, "soru": soru, "cevap": cevap, "komut": komut, "hiz": hiz, "ses_bayt": len(pcm), "audio_b64": audio_b64}
+
+
+@app.post("/panel-sesli-sor")
+async def panel_sesli_sor(
+    request: Request,
+    esp_seslendir: bool = False,
+    canli: bool = False,
+    hiz: float | None = None,
+    x_sample_rate: int = Header(default=16000),
+):
+    istek_id = uuid.uuid4().hex[:8]
+    ham_pcm = await request.body()
+    sr = x_sample_rate if 8000 <= x_sample_rate <= 48000 else 16000
+    aktif_hiz = hiz_degerini_sinirla(durum_state["tts_hiz"] if hiz is None else hiz)
+    durum_state["tts_hiz"] = aktif_hiz
+
+    temiz_pcm, rms = await asyncio.to_thread(tarayici_pcm_hazirla, ham_pcm)
+    if not temiz_pcm:
+        if canli:
+            return {"ok": True, "sessiz": True, "soru": "", "cevap": "", "audio_b64": ""}
+        return JSONResponse({"ok": False, "hata": "Mikrofon sesi duyulamadı, tekrar dene."}, status_code=400)
+
+    wav_veri = pcm_to_wav(temiz_pcm, sr)
+    transkript, stt_ok = await sesi_metne_cevir(wav_veri, ham_wav=wav_veri, istek_id=istek_id)
+    if not transkript:
+        if canli:
+            return {"ok": True, "sessiz": True, "soru": "", "cevap": "", "audio_b64": ""}
+        return {"ok": True, "sessiz": False, "soru": "", "cevap": ANLASILMADI_MESAJI, "komut": "YOK", "audio_b64": ""}
+
+    yeni_soru_icin_temizle(istek_id)
+    soru_out, cevap, komut = await ai_yanit_uret(transkript, wav_bytes=wav_veri, istek_id=istek_id)
+    cevap = cevabi_sigdir(cevap, VARSAYILAN_MAX_PCM, hiz=aktif_hiz)
+    pcm = await metni_pcm_yap(cevap, max_pcm=VARSAYILAN_MAX_PCM, istek_id=istek_id, hiz=aktif_hiz) if cevap else b""
+
+    etiket = "LIVE" if canli else "WEB-MIC"
+    durum_state["son_soru"] = soru_out or transkript
+    durum_state["son_cevap"] = cevap
+    hareket_ekle("SORU", f"[{istek_id}][{etiket}] {durum_state['son_soru']}")
+
+    if komut and komut != "YOK":
+        komutu_uygula(komut)
+        hareket_ekle("AI", f"[{istek_id}][{komut}] {cevap}")
+        if esp_seslendir and pcm:
+            durum_guncelle(ses_pcm=pcm)
+    else:
+        hareket_ekle("AI", f"[{istek_id}] {cevap}")
+        if esp_seslendir and pcm:
+            durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=cevap, ses_pcm=pcm)
+
+    audio_b64 = base64.b64encode(pcm_to_wav(pcm, TTS_SAMPLE_RATE)).decode("ascii") if pcm else ""
+    return {
+        "ok": True,
+        "sessiz": False,
+        "request_id": istek_id,
+        "soru": durum_state["son_soru"],
+        "cevap": cevap,
+        "komut": komut,
+        "hiz": aktif_hiz,
+        "audio_b64": audio_b64,
+    }
 
 
 @app.post("/panel-hareket-temizle")
@@ -1258,7 +1370,7 @@ async def ana_sayfa():
   :root{--bg:#0b0f17;--card:#131926;--card-2:#192132;--border:#263044;--text:#e6edf7;--muted:#8b98b0;--cyan:#06b6d4;--green:#10b981;--amber:#f59e0b;--red:#ef4444;}
   *{box-sizing:border-box;}
   body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px;}
-  .container{max-width:1080px;margin:0 auto;}
+  .container{max-width:1100px;margin:0 auto;}
   .topbar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:16px;}
   .brand{display:flex;align-items:center;gap:10px;}
   .brand-dot{width:12px;height:12px;border-radius:50%;background:var(--cyan);box-shadow:0 0 12px var(--cyan);}
@@ -1271,16 +1383,16 @@ async def ana_sayfa():
   .pill.ai-ok{color:#38bdf8;border-color:rgba(56,189,248,.35);}
   .pill.ai-warn{color:#fbbf24;border-color:rgba(251,191,36,.35);}
   .pill.ai-err{color:#f87171;border-color:rgba(248,113,113,.45);}
-  .grid{display:grid;grid-template-columns:1.15fr .85fr;gap:16px;}
-  @media(max-width:820px){.grid{grid-template-columns:1fr;}}
+  .grid{display:grid;grid-template-columns:1.18fr .82fr;gap:16px;}
+  @media(max-width:860px){.grid{grid-template-columns:1fr;}}
   .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:16px;}
   .card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;}
   .card-head h2{font-size:15px;margin:0;color:#f1f5f9;}
   .sub{font-size:12px;color:var(--muted);}
-  .cam-box{position:relative;background:#070a10;border:1px solid var(--border);border-radius:10px;overflow:hidden;min-height:260px;display:flex;align-items:center;justify-content:center;}
-  .cam-box img{width:100%;max-height:360px;object-fit:contain;display:block;}
+  .cam-box{position:relative;background:#070a10;border:1px solid var(--border);border-radius:10px;overflow:hidden;min-height:240px;display:flex;align-items:center;justify-content:center;}
+  .cam-box img{width:100%;max-height:340px;object-fit:contain;display:block;}
   .cam-empty{position:absolute;color:var(--muted);font-size:13px;text-align:center;padding:20px;}
-  .btn-row{display:flex;flex-wrap:wrap;gap:8px;}
+  .btn-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;}
   button{background:var(--card-2);color:var(--text);border:1px solid var(--border);padding:9px 13px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;transition:.15s ease;}
   button:hover{border-color:var(--cyan);background:#1e293b;}
   button:disabled{opacity:.55;cursor:not-allowed;}
@@ -1291,32 +1403,33 @@ async def ana_sayfa():
   button.success:hover{background:#047857;}
   button.danger{background:rgba(239,68,68,.16);border-color:rgba(239,68,68,.45);color:#fca5a5;}
   button.danger:hover{background:rgba(239,68,68,.28);}
+  button.rec-on{background:#dc2626;border-color:#ef4444;color:#fff;animation:pulse 1.2s infinite;}
+  button.live-on{background:#059669;border-color:#34d399;color:#fff;box-shadow:0 0 14px rgba(16,185,129,.45);}
   button.sm{padding:7px 11px;font-size:12px;}
-  .tab-bar{display:flex;gap:6px;background:#0b0f17;padding:4px;border-radius:10px;border:1px solid var(--border);}
-  .tab-btn{border:none;background:transparent;color:var(--muted);padding:7px 12px;border-radius:7px;font-size:12px;font-weight:700;}
-  .tab-btn:hover{background:rgba(255,255,255,.04);color:var(--text);border:none;}
-  .tab-btn.active{background:rgba(6,182,212,.2);color:#67e8f9;}
+  @keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.55);}50%{box-shadow:0 0 0 7px rgba(239,68,68,0);}}
   .speed-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;background:#0b0f17;border:1px solid var(--border);border-radius:10px;padding:8px 10px;margin-bottom:12px;}
   .speed-label{font-size:12px;color:var(--muted);font-weight:600;}
   .speed-btns{display:flex;flex-wrap:wrap;gap:5px;}
   .speed-btn{padding:5px 8px;font-size:11px;border-radius:7px;}
-  .input-group{display:flex;gap:8px;margin-bottom:10px;}
-  input[type="text"],input:not([type]){flex:1;background:#0b0f17;border:1px solid var(--border);border-radius:9px;padding:10px 12px;color:var(--text);font-size:13px;}
+  .input-group{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;}
+  input[type="text"],input:not([type]){flex:1;min-width:190px;background:#0b0f17;border:1px solid var(--border);border-radius:9px;padding:10px 12px;color:var(--text);font-size:13px;}
   input:focus{outline:none;border-color:var(--cyan);}
-  .check-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;font-size:12px;color:var(--muted);}
+  .check-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin:8px 0 10px;font-size:12px;color:var(--muted);}
   .check-row label{display:flex;align-items:center;gap:6px;cursor:pointer;color:#cbd5e1;}
-  .ai-status{font-size:12px;color:#38bdf8;margin-top:8px;min-height:16px;}
+  .voice-panel{background:#0b0f17;border:1px solid var(--border);border-radius:11px;padding:12px;margin-bottom:12px;}
+  .vu-wrap{height:7px;background:#1e293b;border-radius:999px;overflow:hidden;margin-top:9px;}
+  .vu-bar{height:100%;width:0%;background:linear-gradient(90deg,#10b981,#06b6d4,#f59e0b);transition:width 60ms linear;}
+  .status-line{font-size:12px;color:#38bdf8;margin-top:8px;min-height:16px;line-height:1.4;}
   .active-msg{background:var(--card-2);border-left:3px solid var(--cyan);padding:10px 12px;border-radius:8px;font-size:13px;margin-bottom:12px;color:#dbeafe;}
   .audio-item{background:var(--card-2);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:10px;}
   .audio-item:last-child{margin-bottom:0;}
   .audio-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:12px;font-weight:600;color:#cbd5e1;}
   .audio-head a{color:#38bdf8;text-decoration:none;font-size:11px;}
-  .audio-head a:hover{text-decoration:underline;}
   audio{width:100%;height:36px;display:block;}
   .qa-box{background:var(--card-2);border:1px solid var(--border);border-radius:10px;padding:11px 12px;margin-bottom:12px;font-size:13px;}
   .qa-q{color:#fcd34d;font-weight:600;margin-bottom:6px;}
   .qa-a{color:#e0f2fe;line-height:1.45;}
-  .log-list{list-style:none;padding:0;margin:0;max-height:440px;overflow-y:auto;}
+  .log-list{list-style:none;padding:0;margin:0;max-height:460px;overflow-y:auto;}
   .log-item{display:flex;align-items:flex-start;gap:10px;padding:10px 0;border-bottom:1px solid var(--border);font-size:13px;}
   .log-item:last-child{border-bottom:none;}
   .tag{font-size:10px;font-weight:700;padding:3px 7px;border-radius:6px;min-width:62px;text-align:center;background:#1e293b;color:#94a3b8;}
@@ -1352,6 +1465,7 @@ async def ana_sayfa():
 
   <div class="grid">
     <div>
+      <!-- 1. KAPI KAMERASI -->
       <div class="card">
         <div class="card-head">
           <div>
@@ -1371,11 +1485,12 @@ async def ana_sayfa():
         </div>
       </div>
 
+      <!-- 2. AYRI BOLUM: SESLI DUYURU (YAZILI + MIKROFON) -->
       <div class="card">
         <div class="card-head">
-          <div class="tab-bar">
-            <button id="tabBtnDuyuru" class="tab-btn active" type="button" onclick="tabSec('duyuru')">Sesli Duyuru</button>
-            <button id="tabBtnAi" class="tab-btn" type="button" onclick="tabSec('ai')">Yazılı AI Sor</button>
+          <div>
+            <h2>Sesli Duyuru (Yazılı &amp; Mikrofon)</h2>
+            <div class="sub">İç ünite hoparlörüne yazılı veya mikrofonla anlık duyuru gönder</div>
           </div>
           <button class="sm" type="button" onclick="hizliMesaj('Sentio ses sistemi aktif ve hazır.')">Hoparlör Testi</button>
         </div>
@@ -1394,39 +1509,69 @@ async def ana_sayfa():
           </div>
         </div>
 
-        <div id="tabDuyuru">
-          <div class="input-group">
-            <input id="msgInput" placeholder="Örn: Kargoyu kapının önüne bırakabilirsiniz..." onkeydown="if(event.key==='Enter') mesajGonder()" />
-            <button class="success" id="btnSeslendir" type="button" onclick="mesajGonder()">Seslendir</button>
-          </div>
-          <div class="btn-row">
-            <button class="sm" type="button" onclick="hizliMesaj('Hoş geldiniz, hemen kapıyı açıyorum.')">Hoş geldiniz</button>
-            <button class="sm" type="button" onclick="hizliMesaj('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.')">Kargoyu bırakın</button>
-            <button class="sm" type="button" onclick="hizliMesaj('Şu an müsait değilim, lütfen daha sonra tekrar geliniz.')">Müsait değilim</button>
-          </div>
+        <div class="input-group">
+          <input id="msgInput" placeholder="Örn: Kargoyu kapının önüne bırakabilirsiniz..." onkeydown="if(event.key==='Enter') mesajGonder()" />
+          <button class="success" id="btnSeslendir" type="button" onclick="mesajGonder()">Seslendir</button>
         </div>
 
-        <div id="tabAi" style="display:none;">
-          <div class="input-group">
-            <input id="aiInput" placeholder="Mikrofon yerine Sentio'ya yazılı soru veya komut yaz..." onkeydown="if(event.key==='Enter') aiYaziliSor()" />
-            <button class="primary" id="btnAiSor" type="button" onclick="aiYaziliSor()">Sor</button>
+        <div class="voice-panel">
+          <div class="btn-row" style="justify-content:space-between;">
+            <button id="btnDuyuruMic" class="primary" type="button" onclick="duyuruMikrofonTetikle()">🎙️ Mikrofonla Duyuru Yap</button>
+            <label style="font-size:12px;color:#cbd5e1;display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input id="duyuruDirektChk" type="checkbox" checked />
+              Kendi sesimle çal (İnterkom — kapalıysa Sentio seslendirir)
+            </label>
           </div>
-          <div class="check-row">
-            <label><input id="aiSeslendirChk" type="checkbox" checked /> Cevabı iç üniteden seslendir</label>
-            <div class="btn-row" style="align-items:center;">
-              <span class="sub" id="hafizaBilgi">Hafıza: 0 tur</span>
-              <button class="sm" type="button" onclick="hafizaTemizle()">Hafızayı Sıfırla</button>
-            </div>
-          </div>
-          <div class="btn-row">
-            <button class="sm" type="button" onclick="hizliAiSor('Bugün Gaziantep hava durumu nasıl?')">Hava durumu</button>
-            <button class="sm" type="button" onclick="hizliAiSor('Saat kaç?')">Saat kaç</button>
-            <button class="sm" type="button" onclick="hizliAiSor('Kapıya bak')">Kapıya bak</button>
-          </div>
-          <div id="aiDurum" class="ai-status"></div>
+          <div class="vu-wrap"><div id="vuDuyuru" class="vu-bar"></div></div>
+          <div id="duyuruDurum" class="status-line"></div>
+        </div>
+
+        <div class="btn-row">
+          <button class="sm" type="button" onclick="hizliMesaj('Hoş geldiniz, hemen kapıyı açıyorum.')">Hoş geldiniz</button>
+          <button class="sm" type="button" onclick="hizliMesaj('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.')">Kargoyu bırakın</button>
+          <button class="sm" type="button" onclick="hizliMesaj('Şu an müsait değilim, lütfen daha sonra tekrar geliniz.')">Müsait değilim</button>
         </div>
       </div>
 
+      <!-- 3. AYRI BOLUM: SENTIO AI ASISTAN (YAZILI + SESLI + CANLI LIVE) -->
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Sentio AI Asistan (Yazılı / Sesli / Canlı LIVE)</h2>
+            <div class="sub">Tarayıcı mikrofonuyla soru sor veya Sentio ile canlı sesli sohbet et</div>
+          </div>
+          <div class="btn-row">
+            <span class="sub" id="hafizaBilgi">Hafıza: 0 tur</span>
+            <button class="sm" type="button" onclick="hafizaTemizle()">Hafızayı Sıfırla</button>
+          </div>
+        </div>
+
+        <div class="voice-panel">
+          <div class="btn-row">
+            <button id="btnAiMic" class="primary" type="button" onclick="aiMikrofonTetikle()">🎙️ Sesli Sor (Tek Soru)</button>
+            <button id="btnAiLive" class="success" type="button" onclick="liveSohbetTetikle()">🟢 Canlı Sohbet Başlat (LIVE)</button>
+          </div>
+          <div class="check-row" style="margin-bottom:4px;">
+            <label><input id="aiTarayiciChk" type="checkbox" checked /> Cevabı buradan (PC/Tel) çal</label>
+            <label><input id="aiEspChk" type="checkbox" checked /> İç üniteden (ESP32) de seslendir</label>
+          </div>
+          <div class="vu-wrap"><div id="vuAi" class="vu-bar"></div></div>
+          <div id="aiDurum" class="status-line">Hazır — konuşmak için Sesli Sor veya Canlı Sohbet'e tıkla.</div>
+        </div>
+
+        <div class="input-group">
+          <input id="aiInput" placeholder="Sentio'ya yazılı soru veya komut yaz..." onkeydown="if(event.key==='Enter') aiYaziliSor()" />
+          <button class="primary" id="btnAiSor" type="button" onclick="aiYaziliSor()">Yazılı Sor</button>
+        </div>
+
+        <div class="btn-row">
+          <button class="sm" type="button" onclick="hizliAiSor('Bugün Gaziantep hava durumu nasıl?')">Hava durumu</button>
+          <button class="sm" type="button" onclick="hizliAiSor('Saat kaç?')">Saat kaç</button>
+          <button class="sm" type="button" onclick="hizliAiSor('Kapıya bak')">Kapıya bak</button>
+        </div>
+      </div>
+
+      <!-- 4. ROBOT YUZU KONTROLU -->
       <div class="card">
         <div class="card-head">
           <h2>Sentio Robot Yüzü &amp; Durum Kontrolü</h2>
@@ -1446,7 +1591,7 @@ async def ana_sayfa():
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Son Mikrofon Kaydı (PC'den Dinle)</h2>
+            <h2>Son ESP32 Mikrofon Kaydı</h2>
             <div class="sub" id="kayitBilgi">Henüz ses kaydı gelmedi</div>
           </div>
         </div>
@@ -1461,7 +1606,7 @@ async def ana_sayfa():
           </div>
           <div class="audio-item" id="temizKutu">
             <div class="audio-head">
-              <span>2. STT Kaydı (Sıfır Yükseltme / Ham Geçiş)</span>
+              <span>2. STT Kaydı (Ham Geçiş)</span>
               <a id="temizIndir" href="/son-kayit-temiz.wav" download="sentio_temiz_kayit.wav">WAV İndir</a>
             </div>
             <audio id="temizAudio" controls preload="none"></audio>
@@ -1473,7 +1618,7 @@ async def ana_sayfa():
         <div class="card-head">
           <div>
             <h2>Son Hareketler &amp; Sesli Sohbet</h2>
-            <div class="sub">Sorulan sorular, AI yanıtları, zil ve kamera kayıtları</div>
+            <div class="sub">Sorulan sorular, LIVE sohbet, duyuru ve kamera kayıtları</div>
           </div>
           <button class="sm danger" onclick="hareketTemizle()">Temizle</button>
         </div>
@@ -1493,15 +1638,251 @@ async def ana_sayfa():
 let sonFotoSaat="",sonKayitSaat="",aktifHiz=1.0,hizYuklendi=false,yenileniyor=false;
 const escHtml=s=>String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 
-function tabSec(sekme){
-  const d=sekme==='duyuru';
-  document.getElementById('tabDuyuru').style.display=d?'block':'none';
-  document.getElementById('tabAi').style.display=d?'none':'block';
-  document.getElementById('tabBtnDuyuru').classList.toggle('active',d);
-  document.getElementById('tabBtnAi').classList.toggle('active',!d);
-  document.getElementById(d?'msgInput':'aiInput').focus();
+// ==================== TARAYICI MIKROFON & LIVE VAD MOTORU ====================
+let micCtx=null,micStream=null,micSrc=null,micProc=null,micGain=null;
+let aktifKayitTip=null; // 'duyuru' | 'ai' | 'live' | null
+let kayitParcalari=[],onTampon=[],kayitBasMs=0;
+let liveDurum="kapali"; // 'kapali' | 'dinliyor' | 'dusunuyor' | 'konusuyor'
+let konusmaBasladi=false,sonSesMs=0;
+let aktifAudio=null;
+
+function downsampleTo16k(floatBuf,inRate){
+  if(inRate===16000){
+    const out=new Int16Array(floatBuf.length);
+    for(let i=0;i<floatBuf.length;i++){const s=Math.max(-1,Math.min(1,floatBuf[i]));out[i]=s<0?s*32768:s*32767;}
+    return out;
+  }
+  const ratio=inRate/16000,newLen=Math.round(floatBuf.length/ratio),out=new Int16Array(newLen);
+  for(let i=0;i<newLen;i++){
+    const pos=i*ratio,idx=Math.floor(pos),frac=pos-idx;
+    const s0=floatBuf[idx]||0,s1=(idx+1<floatBuf.length)?floatBuf[idx+1]:s0;
+    const s=Math.max(-1,Math.min(1,s0+(s1-s0)*frac));
+    out[i]=s<0?s*32768:s*32767;
+  }
+  return out;
 }
 
+function birlestirInt16(list){
+  let total=0;for(const a of list) total+=a.length;
+  const res=new Int16Array(total);let off=0;
+  for(const a of list){res.set(a,off);off+=a.length;}
+  return res;
+}
+
+function sesCaldur(){
+  if(aktifAudio){try{aktifAudio.pause();aktifAudio.src="";}catch(e){}aktifAudio=null;}
+}
+
+function wavBase64Cal(b64){
+  return new Promise(resolve=>{
+    sesCaldur();
+    if(!b64){resolve();return;}
+    const a=new Audio("data:audio/wav;base64,"+b64);
+    aktifAudio=a;
+    a.onended=()=>{if(aktifAudio===a) aktifAudio=null;resolve();};
+    a.onerror=()=>{if(aktifAudio===a) aktifAudio=null;resolve();};
+    a.play().catch(()=>{if(aktifAudio===a) aktifAudio=null;resolve();});
+  });
+}
+
+async function mikrofonKapat(){
+  aktifKayitTip=null;liveDurum="kapali";konusmaBasladi=false;
+  kayitParcalari=[];onTampon=[];
+  if(micProc){try{micProc.disconnect();}catch(e){}micProc=null;}
+  if(micSrc){try{micSrc.disconnect();}catch(e){}micSrc=null;}
+  if(micGain){try{micGain.disconnect();}catch(e){}micGain=null;}
+  if(micStream){micStream.getTracks().forEach(t=>t.stop());micStream=null;}
+  if(micCtx){try{await micCtx.close();}catch(e){}micCtx=null;}
+  document.getElementById('vuDuyuru').style.width='0%';
+  document.getElementById('vuAi').style.width='0%';
+  const bD=document.getElementById('btnDuyuruMic');bD.textContent='🎙️ Mikrofonla Duyuru Yap';bD.className='primary';
+  const bA=document.getElementById('btnAiMic');bA.textContent='🎙️ Sesli Sor (Tek Soru)';bA.className='primary';
+  const bL=document.getElementById('btnAiLive');bL.textContent='🟢 Canlı Sohbet Başlat (LIVE)';bL.className='success';
+}
+
+async function mikrofonAc(tip){
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    throw new Error("Tarayıcı mikrofon API'sini desteklemiyor (HTTPS gerekli).");
+  }
+  micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});
+  const AC=window.AudioContext||window.webkitAudioContext;
+  micCtx=new AC();
+  if(micCtx.state==='suspended') await micCtx.resume();
+  micSrc=micCtx.createMediaStreamSource(micStream);
+  micProc=micCtx.createScriptProcessor(4096,1,1);
+  micGain=micCtx.createGain();micGain.gain.value=0;
+
+  aktifKayitTip=tip;
+  kayitParcalari=[];onTampon=[];kayitBasMs=Date.now();
+  konusmaBasladi=false;sonSesMs=Date.now();
+
+  micProc.onaudioprocess=e=>{
+    if(!aktifKayitTip) return;
+    const inp=e.inputBuffer.getChannelData(0);
+    let sumSq=0;for(let i=0;i<inp.length;i++) sumSq+=inp[i]*inp[i];
+    const rms=Math.sqrt(sumSq/inp.length);
+    const pct=Math.min(100,Math.round(rms*420))+'%';
+
+    if(aktifKayitTip==='duyuru'){
+      document.getElementById('vuDuyuru').style.width=pct;
+      kayitParcalari.push(downsampleTo16k(inp,micCtx.sampleRate));
+      if(Date.now()-kayitBasMs>=15000) duyuruMikrofonTetikle();
+    }else if(aktifKayitTip==='ai'){
+      document.getElementById('vuAi').style.width=pct;
+      kayitParcalari.push(downsampleTo16k(inp,micCtx.sampleRate));
+      if(Date.now()-kayitBasMs>=15000) aiMikrofonTetikle();
+    }else if(aktifKayitTip==='live'){
+      if(liveDurum!=='dinliyor'){document.getElementById('vuAi').style.width='0%';return;}
+      document.getElementById('vuAi').style.width=pct;
+      const chunk=downsampleTo16k(inp,micCtx.sampleRate);
+      if(!konusmaBasladi){
+        onTampon.push(chunk);if(onTampon.length>5) onTampon.shift();
+        if(rms>0.018){
+          konusmaBasladi=true;
+          kayitBasMs=Date.now();
+          sonSesMs=Date.now();
+          kayitParcalari=onTampon.slice();
+          onTampon=[];
+          document.getElementById('aiDurum').textContent='🟢 LIVE: Konuşma algılandı, dinliyorum...';
+        }
+      }else{
+        kayitParcalari.push(chunk);
+        if(rms>0.015) sonSesMs=Date.now();
+        const sessizMs=Date.now()-sonSesMs;
+        const toplamMs=Date.now()-kayitBasMs;
+        if(sessizMs>1150||toplamMs>13000){
+          const gonderilecek=birlestirInt16(kayitParcalari);
+          kayitParcalari=[];konusmaBasladi=false;
+          if(gonderilecek.length>=7000){
+            liveTurGonder(gonderilecek);
+          }else{
+            document.getElementById('aiDurum').textContent='🟢 LIVE: Dinliyorum... Konuşabilirsin.';
+          }
+        }
+      }
+    }
+  };
+
+  micSrc.connect(micProc);micProc.connect(micGain);micGain.connect(micCtx.destination);
+}
+
+// 1) SESLI DUYURU MIKROFONU
+async function duyuruMikrofonTetikle(){
+  const durum=document.getElementById('duyuruDurum');
+  if(aktifKayitTip==='duyuru'){
+    const pcm=birlestirInt16(kayitParcalari);
+    await mikrofonKapat();
+    if(pcm.length<3200){durum.textContent='Kayıt çok kısa, tekrar dene.';return;}
+    const mod=document.getElementById('duyuruDirektChk').checked?'direkt':'tts';
+    durum.textContent=mod==='direkt'?'Sesin iç üniteye gönderiliyor...':'Konuşman metne çevrilip seslendiriliyor...';
+    try{
+      const r=await fetch(`/panel-sesli-duyuru?mod=${mod}&hiz=${aktifHiz}`,{
+        method:'POST',
+        headers:{'Content-Type':'application/octet-stream','x-sample-rate':'16000'},
+        body:pcm.buffer
+      });
+      const d=await r.json();
+      durum.textContent=d.ok?(d.mesaj||'Duyuru gönderildi.'):('Hata: '+(d.hata||'Gönderilemedi'));
+      yenile();
+    }catch(e){durum.textContent='Bağlantı hatası oluştu.';}
+    return;
+  }
+  sesCaldur();await mikrofonKapat();
+  try{
+    await mikrofonAc('duyuru');
+    const b=document.getElementById('btnDuyuruMic');
+    b.textContent='⏹️ Kaydı Bitir & Duyur';b.className='rec-on';
+    durum.textContent='🔴 Kayıt açık — konuş, bitince tekrar tıkla...';
+  }catch(e){durum.textContent='Mikrofon açılamadı: '+e.message;}
+}
+
+// 2) AI TEK SORU MIKROFONU
+async function aiMikrofonTetikle(){
+  const durum=document.getElementById('aiDurum');
+  if(aktifKayitTip==='ai'){
+    const pcm=birlestirInt16(kayitParcalari);
+    await mikrofonKapat();
+    if(pcm.length<3200){durum.textContent='Kayıt çok kısa, tekrar dene.';return;}
+    const esp=document.getElementById('aiEspChk').checked?'true':'false';
+    const tarayici=document.getElementById('aiTarayiciChk').checked;
+    durum.textContent='Sentio dinledi, düşünüyor...';
+    try{
+      const r=await fetch(`/panel-sesli-sor?esp_seslendir=${esp}&canli=false&hiz=${aktifHiz}`,{
+        method:'POST',
+        headers:{'Content-Type':'application/octet-stream','x-sample-rate':'16000'},
+        body:pcm.buffer
+      });
+      const d=await r.json();
+      if(d.ok){
+        durum.textContent=(d.soru?('Sen: "'+d.soru+'" → '):'')+'Sentio: '+(d.cevap||'');
+        yenile();
+        if(tarayici&&d.audio_b64) await wavBase64Cal(d.audio_b64);
+      }else durum.textContent='Hata: '+(d.hata||'Yanıt alınamadı');
+    }catch(e){durum.textContent='Bağlantı hatası oluştu.';}
+    return;
+  }
+  sesCaldur();await mikrofonKapat();
+  try{
+    await mikrofonAc('ai');
+    const b=document.getElementById('btnAiMic');
+    b.textContent='⏹️ Bitir & Sor';b.className='rec-on';
+    durum.textContent='🔴 Dinliyorum — sorunu söyle, bitince tekrar tıkla...';
+  }catch(e){durum.textContent='Mikrofon açılamadı: '+e.message;}
+}
+
+// 3) CANLI SOHBET (LIVE MODE)
+async function liveSohbetTetikle(){
+  const durum=document.getElementById('aiDurum');
+  if(aktifKayitTip==='live'){
+    sesCaldur();await mikrofonKapat();
+    durum.textContent='Canlı sohbet durduruldu.';
+    return;
+  }
+  sesCaldur();await mikrofonKapat();
+  try{
+    await mikrofonAc('live');
+    liveDurum='dinliyor';
+    const b=document.getElementById('btnAiLive');
+    b.textContent='⏹️ Canlı Sohbeti Durdur';b.className='live-on';
+    durum.textContent='🟢 LIVE AKTİF: Dinliyorum... Normal sesle konuş, sustuğunda Sentio cevaplayacak.';
+  }catch(e){durum.textContent='Canlı sohbet için mikrofon açılamadı: '+e.message;}
+}
+
+async function liveTurGonder(pcm){
+  if(aktifKayitTip!=='live') return;
+  liveDurum='dusunuyor';
+  const durum=document.getElementById('aiDurum');
+  durum.textContent='🟣 LIVE: Sentio düşünüyor...';
+  const esp=document.getElementById('aiEspChk').checked?'true':'false';
+  const tarayici=document.getElementById('aiTarayiciChk').checked;
+  try{
+    const r=await fetch(`/panel-sesli-sor?esp_seslendir=${esp}&canli=true&hiz=${aktifHiz}`,{
+      method:'POST',
+      headers:{'Content-Type':'application/octet-stream','x-sample-rate':'16000'},
+      body:pcm.buffer
+    });
+    const d=await r.json();
+    if(aktifKayitTip!=='live') return;
+    if(d.ok&&!d.sessiz&&d.cevap){
+      durum.textContent='🔊 LIVE — Sen: "'+d.soru+'" → Sentio: '+d.cevap;
+      yenile();
+      if(tarayici&&d.audio_b64){
+        liveDurum='konusuyor';
+        await wavBase64Cal(d.audio_b64);
+        await new Promise(res=>setTimeout(res,350));
+      }
+    }
+  }catch(e){
+    if(aktifKayitTip==='live') durum.textContent='⚠️ LIVE bağlantı gecikti, tekrar dinliyorum...';
+  }
+  if(aktifKayitTip==='live'){
+    kayitParcalari=[];onTampon=[];konusmaBasladi=false;
+    liveDurum='dinliyor';
+    durum.textContent='🟢 LIVE: Dinliyorum... Konuşabilirsin.';
+  }
+}
+
+// ==================== GENEL PANEL FONKSIYONLARI ====================
 function hizButonlariniGuncelle(hiz){
   aktifHiz=Number(hiz)||1.0;
   document.querySelectorAll('#hizButonlari .speed-btn').forEach(b=>{
@@ -1528,8 +1909,7 @@ async function yenile(){
     if(!hizYuklendi&&d.tts_hiz){hizButonlariniGuncelle(d.tts_hiz);hizYuklendi=true;}
 
     const badge=document.getElementById('durumBadge');
-    badge.textContent=d.tur+' ('+d.ifade+')';
-    badge.className='pill '+d.tur;
+    badge.textContent=d.tur+' ('+d.ifade+')';badge.className='pill '+d.tur;
 
     const aiBadge=document.getElementById('aiBadge');
     aiBadge.textContent=d.api_hazir?('Gemini: '+d.model):'Gemini Anahtarı Yok!';
@@ -1553,14 +1933,11 @@ async function yenile(){
       document.getElementById('kayitBilgi').textContent=(d.kayit_saat||'')+' — '+(d.kayit_bilgi||'');
       temizKutu.style.display=d.temiz_kayit_var?'block':'none';
       if(d.kayit_saat&&d.kayit_saat!==sonKayitSaat){
-        sonKayitSaat=d.kayit_saat;
-        const ts=Date.now();
-        const hamEl=document.getElementById('hamAudio');
-        hamEl.src='/son-kayit-ham.wav?t='+ts;hamEl.load();
+        sonKayitSaat=d.kayit_saat;const ts=Date.now();
+        const hamEl=document.getElementById('hamAudio');hamEl.src='/son-kayit-ham.wav?t='+ts;hamEl.load();
         document.getElementById('hamIndir').href='/son-kayit-ham.wav?t='+ts;
         if(d.temiz_kayit_var){
-          const temizEl=document.getElementById('temizAudio');
-          temizEl.src='/son-kayit-temiz.wav?t='+ts;temizEl.load();
+          const temizEl=document.getElementById('temizAudio');temizEl.src='/son-kayit-temiz.wav?t='+ts;temizEl.load();
           document.getElementById('temizIndir').href='/son-kayit-temiz.wav?t='+ts;
         }
       }
@@ -1610,22 +1987,26 @@ async function mesajGonder(){
   const btn=document.getElementById('btnSeslendir');btn.disabled=true;
   try{
     await fetch('/panel-mesaj',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({metin,hiz:aktifHiz})});
-    inp.value='';yenile();
+    inp.value='';document.getElementById('duyuruDurum').textContent='Duyuru gönderildi: "'+metin+'"';yenile();
   }finally{btn.disabled=false;}
 }
 async function hizliMesaj(metin){
   await fetch('/panel-mesaj',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({metin,hiz:aktifHiz})});
-  yenile();
+  document.getElementById('duyuruDurum').textContent='Duyuru gönderildi: "'+metin+'"';yenile();
 }
 async function aiYaziliSor(){
   const inp=document.getElementById('aiInput'),soru=inp.value.trim();
   if(!soru) return;
-  const btn=document.getElementById('btnAiSor'),durum=document.getElementById('aiDurum'),seslendir=document.getElementById('aiSeslendirChk').checked;
+  const btn=document.getElementById('btnAiSor'),durum=document.getElementById('aiDurum');
+  const esp=document.getElementById('aiEspChk').checked;
+  const tarayici=document.getElementById('aiTarayiciChk').checked;
   btn.disabled=true;durum.textContent='Sentio düşünüyor...';
   try{
-    const d=await (await fetch('/panel-yazili-sor',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({soru,seslendir,hiz:aktifHiz})})).json();
-    if(d.ok){inp.value='';durum.textContent='Sentio ('+d.hiz+'x): '+(d.cevap||'');yenile();}
-    else durum.textContent='Hata: '+(d.hata||'Yanıt alınamadı');
+    const d=await (await fetch('/panel-yazili-sor',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({soru,seslendir:esp,tarayici_cal:tarayici,hiz:aktifHiz})})).json();
+    if(d.ok){
+      inp.value='';durum.textContent='Sentio ('+d.hiz+'x): '+(d.cevap||'');yenile();
+      if(tarayici&&d.audio_b64) await wavBase64Cal(d.audio_b64);
+    }else durum.textContent='Hata: '+(d.hata||'Yanıt alınamadı');
   }catch(e){durum.textContent='Bağlantı hatası oluştu.';}
   finally{btn.disabled=false;}
 }
