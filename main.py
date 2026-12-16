@@ -179,9 +179,9 @@ def yeni_soru_icin_temizle(istek_id: str):
     durum_state["son_yanit_metin"] = ""
 
 
-# ==================== SADECE SES YUKSELTME (SIFIR FILTRE / SIFIR DRC) ====================
+# ==================== SIFIR YUKSELTME / HAM GECIS SES MOTORU ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """Filtre veya kirpma yapmadan sadece DC kaymasini alir ve ham kaydin sesini sabit kazanc ile yukseltir."""
+    """Ses yukseltme, filtre ve kirpma kapali: sadece DC kaymasini alip ham kaydi 1.0x gecirir."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
@@ -189,18 +189,11 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
     samples = np.frombuffer(pcm_bytes[:n], dtype="<i2").astype(np.float32)
     samples -= float(np.mean(samples))
 
-    peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
-    if peak < 60.0 or rms < 8.0:
+    if rms < 8.0:
         return b"", rms
 
-    # Tonu bozmadan sadece sabit kazanc ile ses yukselt
-    ref = float(np.percentile(np.abs(samples), 99.5))
-    if ref > 20.0:
-        kazanc = max(1.0, min(8.0, 24000.0 / ref))
-        samples = np.clip(samples * kazanc, -32767.0, 32767.0)
-
-    return samples.astype("<i2").tobytes(), rms
+    return np.clip(samples, -32767.0, 32767.0).astype("<i2").tobytes(), rms
 
 
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -1049,7 +1042,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     ham_sure = (len(ham_duzgun) // 2) / float(sr)
 
     temiz_pcm, rms = await asyncio.to_thread(pcm_on_isle, ham_duzgun, sr)
-    print(f"[{istek_id}][AUDIO-BOOST] bayt={len(temiz_pcm)} rms={rms:.1f}")
+    print(f"[{istek_id}][AUDIO-RAW] bayt={len(temiz_pcm)} rms={rms:.1f}")
 
     durum_state["son_kayit_ham_wav"] = ham_wav
     durum_state["son_kayit_saat"] = tr_tam_zaman()
@@ -1468,7 +1461,7 @@ async def ana_sayfa():
           </div>
           <div class="audio-item" id="temizKutu">
             <div class="audio-head">
-              <span>2. STT Kaydı (Sadece Ses Yükseltilmiş)</span>
+              <span>2. STT Kaydı (Sıfır Yükseltme / Ham Geçiş)</span>
               <a id="temizIndir" href="/son-kayit-temiz.wav" download="sentio_temiz_kayit.wav">WAV İndir</a>
             </div>
             <audio id="temizAudio" controls preload="none"></audio>
