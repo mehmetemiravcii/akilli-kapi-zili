@@ -249,7 +249,8 @@ def sabit_hisirti_temizle(samples: np.ndarray) -> np.ndarray:
         sessiz_idx = np.argpartition(enerjiler, k)[:k]
         gurultu_profili = np.median(mag[sessiz_idx], axis=0)
 
-        temiz_mag = np.maximum(mag - 0.90 * gurultu_profili, 0.12 * mag)
+        # Sabit PDM hisirtisini agresif temizle
+        temiz_mag = np.maximum(mag - 1.65 * gurultu_profili, 0.03 * mag)
         temiz_frames = np.fft.irfft(temiz_mag * np.exp(1j * phase), n=n_fft, axis=1).astype(np.float32)
 
         out = np.zeros(len(padded), dtype=np.float32)
