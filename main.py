@@ -104,6 +104,19 @@ def header_metin_kodla(metin: str) -> str:
     return urllib.parse.quote(temiz, safe=" .,!?:-_()")
 
 
+def hiz_degerini_sinirla(hiz) -> float:
+    try:
+        v = float(hiz)
+    except (TypeError, ValueError):
+        return 1.0
+    return max(0.5, min(2.0, round(v, 2)))
+
+
+def hiz_to_edge_rate(hiz: float) -> str:
+    yuzde = int(round((hiz_degerini_sinirla(hiz) - 1.0) * 100))
+    return f"{yuzde:+d}%"
+
+
 # ==================== SISTEM DURUMU VE HAREKET GECMISI ====================
 durum_state = {
     "id": 1,
@@ -112,6 +125,7 @@ durum_state = {
     "metin": "Dinlemek için tuşa basılı tutun",
     "ses_var": False,
     "bekleyen_pcm": b"",
+    "tts_hiz": 1.0,
     "son_olay_zamani": "",
     "son_soru": "",
     "son_cevap": "",
@@ -344,27 +358,35 @@ def kisalt_cumle(metin: str, max_karakter: int) -> str:
     return kesik.rstrip(" ,;:-") + "."
 
 
-def cevabi_sigdir(metin: str, max_pcm: int) -> str:
+def cevabi_sigdir(metin: str, max_pcm: int, hiz: float = 1.0) -> str:
     sinir_pcm = max_pcm if (max_pcm and max_pcm > 0) else VARSAYILAN_MAX_PCM
     saniye = sinir_pcm / float(TTS_SAMPLE_RATE * 2)
-    return kisalt_cumle(metin, int(saniye * KARAKTER_PER_SANIYE))
+    hiz_carpan = hiz_degerini_sinirla(hiz)
+    return kisalt_cumle(metin, int(saniye * KARAKTER_PER_SANIYE * hiz_carpan))
 
 
-async def _edge_mp3_al(metin: str) -> bytearray:
+async def _edge_mp3_al(metin: str, hiz: float = 1.0) -> bytearray:
     mp3_buf = bytearray()
-    communicate = edge_tts.Communicate(metin, TTS_SES_ADI, rate="+4%")
+    rate_str = hiz_to_edge_rate(hiz)
+    communicate = edge_tts.Communicate(metin, TTS_SES_ADI, rate=rate_str)
     async for parca in communicate.stream():
         if parca["type"] == "audio":
             mp3_buf.extend(parca["data"])
     return mp3_buf
 
 
-async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "") -> bytes:
+async def metni_pcm_yap(
+    metin: str,
+    max_pcm: int = 0,
+    istek_id: str = "",
+    hiz: float | None = None,
+) -> bytes:
+    hedef_hiz = hiz_degerini_sinirla(durum_state["tts_hiz"] if hiz is None else hiz)
     try:
         mp3_buf = bytearray()
         for edge_deneme in range(2):
             try:
-                mp3_buf = await asyncio.wait_for(_edge_mp3_al(metin), timeout=14.0)
+                mp3_buf = await asyncio.wait_for(_edge_mp3_al(metin, hiz=hedef_hiz), timeout=14.0)
                 if len(mp3_buf) >= 100:
                     break
             except Exception as edge_err:
@@ -375,7 +397,7 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "") -> byt
             def _gtts_ram() -> bytes:
                 from gtts import gTTS
                 b = io.BytesIO()
-                gTTS(text=metin, lang="tr").write_to_fp(b)
+                gTTS(text=metin, lang="tr", slow=(hedef_hiz <= 0.8)).write_to_fp(b)
                 return b.getvalue()
 
             mp3_buf = bytearray(await asyncio.wait_for(asyncio.to_thread(_gtts_ram), timeout=20.0))
@@ -618,7 +640,6 @@ def canli_arama_gerekli_mi(metin: str) -> bool:
 
 
 def arama_sorgusu_hazirla(transkript: str) -> str:
-    """Gun bazli sorularda tam gun, mac/haber sorularinda ay-yil ekler (eski sezon/hafta karismasini onler)."""
     m = transkript.lower()
     if any(w in m for w in ["bugün", "yarın", "dün", "hava", "derece", "sıcaklık", "nöbetçi eczane"]):
         return f"{transkript} {tr_tarih_kisa()}"
@@ -628,7 +649,6 @@ def arama_sorgusu_hazirla(transkript: str) -> str:
 
 
 def tavily_web_ara_sync(sorgu: str, istek_id: str = "") -> str:
-    """Son 7 gun (bulunamazsa son 30 gun) filtreli, yayin tarihine gore sirali Tavily aramasi."""
     if not TAVILY_API_KEY or not sorgu:
         return ""
 
@@ -659,7 +679,6 @@ def tavily_web_ara_sync(sorgu: str, istek_id: str = "") -> str:
                     if not sonuclar:
                         continue
 
-                    # Yayin tarihi olan ve en yeni sonuclari ustte sirala
                     sonuclar.sort(
                         key=lambda r: str(r.get("published_date") or ""),
                         reverse=True,
@@ -719,27 +738,27 @@ def komutu_uygula(komut: str):
     k = (komut or "YOK").strip().upper()
     if k == "FOTO_CEK":
         kamera_state["istek"] = True
-        hareket_ekle("KOMUT", "Sesli komutla kapı kamerasından fotoğraf istendi")
+        hareket_ekle("KOMUT", "Komutla kapı kamerasından fotoğraf istendi")
     elif k == "MOD_UYKU":
         durum_guncelle(tur="HAZIR", ifade="UYKU", metin="Uyku modu aktif")
-        hareket_ekle("KOMUT", "Sesli komutla UYKU moduna geçildi")
+        hareket_ekle("KOMUT", "Komutla UYKU moduna geçildi")
     elif k == "MOD_MUTLU":
         durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Hoş geldiniz!")
-        hareket_ekle("KOMUT", "Sesli komutla MUTLU / Karşılama moduna geçildi")
+        hareket_ekle("KOMUT", "Komutla MUTLU / Karşılama moduna geçildi")
     elif k == "MOD_NORMAL":
         durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
-        hareket_ekle("KOMUT", "Sesli komutla NORMAL moda dönüldü")
+        hareket_ekle("KOMUT", "Komutla NORMAL moda dönüldü")
     elif k == "ZIL_CAL":
         durum_state["son_olay_zamani"] = tr_tam_zaman()
         durum_guncelle(tur="ZIL", ifade="MUTLU", metin=f"Kapıda misafir var! ({tr_saat()})")
-        hareket_ekle("KOMUT", "Sesli komutla kapı zili tetiklendi")
+        hareket_ekle("KOMUT", "Komutla kapı zili tetiklendi")
     elif k == "ACIL_DURUM":
         durum_state["son_olay_zamani"] = tr_tam_zaman()
         durum_guncelle(tur="ACIL", ifade="NORMAL", metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})")
-        hareket_ekle("KOMUT", "Sesli komutla ACİL DURUM tetiklendi!")
+        hareket_ekle("KOMUT", "Komutla ACİL DURUM tetiklendi!")
     elif k == "SIFIRLA":
         durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
-        hareket_ekle("KOMUT", "Sesli komutla uyarılar sıfırlandı")
+        hareket_ekle("KOMUT", "Komutla uyarılar sıfırlandı")
 
 
 def temiz_ses_metni(metin: str) -> str:
@@ -828,7 +847,6 @@ def modelleri_sirala(arama_gerekli: bool = False) -> list[str]:
         uygun = list(ADAY_MODELLER)
 
     if arama_gerekli:
-        # Canli Google aramasinda standart Flash modelleri Flash-Lite'tan daha isabetlidir
         uygun.sort(
             key=lambda m: (
                 0 if ("flash" in m.lower() and "lite" not in m.lower() and "preview" not in m.lower()) else
@@ -857,7 +875,6 @@ def _model_icin_dusunme(model_adi: str):
 
 
 def _grounding_kullanildi_mi(yanit) -> bool:
-    """Gemini yanitinda gercekten canli Google aramasi yapilip yapilmadigini kontrol eder."""
     try:
         candidates = getattr(yanit, "candidates", None) or []
         if not candidates:
@@ -872,18 +889,12 @@ def _grounding_kullanildi_mi(yanit) -> bool:
         return False
 
 
-async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[str, str, str]:
+async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str = "") -> tuple[str, str, str]:
+    """Hem sesli transkript hem de web panelinden gelen yazili sorular icin ortak AI yanit motoru."""
     global AKTIF_MODEL
 
     if not GEMINI_API_KEY and not GROQ_API_KEY:
-        return "", "Render ayarlarında API anahtarı tanımlı değil.", "YOK"
-
-    t_stt = time.perf_counter()
-    transkript, stt_ok = await groq_ses_coz(wav_bytes, istek_id=istek_id)
-    print(f"[{istek_id}][STT] ok={stt_ok} transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
-
-    if stt_ok and not transkript:
-        return "", ANLASILMADI_MESAJI, "YOK"
+        return transkript, "Render ayarlarında API anahtarı tanımlı değil.", "YOK"
 
     if transkript:
         komut_sonuc = hizli_komut_bul(transkript)
@@ -962,7 +973,6 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
                             if guncel_soru:
                                 if araclar_aktif:
-                                    # 1. Oncelik: Gemini canli Google Arama (en guncel indeks)
                                     araclar = [types.Tool(google_search=types.GoogleSearch())]
                                     istek_metni = (
                                         f"Bugünün tarihi: {tr_tarih_uzun()}.\n"
@@ -971,7 +981,6 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                                         "Tarihleri karşılaştır; eski haftalara veya geçmiş sezonlara ait sonuçları verme."
                                     )
                                 else:
-                                    # 2. Oncelik: Google Search hata verirse son 7 gun filtreli Tavily baglami
                                     baglam = _tavily_getir_sync()
                                     if baglam:
                                         istek_metni = (
@@ -992,7 +1001,6 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                                 config=cfg,
                             )
 
-                            # Canli arama gereken soruda Google Search tetiklenmediyse Tavily ile dogrula
                             if guncel_soru and araclar_aktif:
                                 grounded = _grounding_kullanildi_mi(yanit)
                                 print(f"[{istek_id}][ARAMA] model={model_adi} google_grounded={grounded}")
@@ -1004,7 +1012,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                             cevap = temiz_ses_metni(yanit.text or "")
                             if cevap:
                                 return transkript, cevap, "YOK"
-                        else:
+                        elif wav_bytes:
                             icerik = [
                                 types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
                                 "Ses kaydındaki Türkçe soruyu veya komutu doğru anlayıp yanıtla.",
@@ -1090,6 +1098,17 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         if "API_KEY_INVALID" in hata_metni or "API key not valid" in hata_metni:
             return transkript, "Gemini API anahtarı geçersiz görünüyor, kontrol et.", "YOK"
         return transkript, (SUNUCU_GECIKTI_MESAJI if transkript else ANLASILMADI_MESAJI), "YOK"
+
+
+async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[str, str, str]:
+    t_stt = time.perf_counter()
+    transkript, stt_ok = await groq_ses_coz(wav_bytes, istek_id=istek_id)
+    print(f"[{istek_id}][STT] ok={stt_ok} transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
+
+    if stt_ok and not transkript:
+        return "", ANLASILMADI_MESAJI, "YOK"
+
+    return await ai_yanit_uret(transkript, wav_bytes=wav_bytes, istek_id=istek_id)
 
 
 # ==================== DIAGNOSTIK TEST UC NOKTASI ====================
@@ -1270,11 +1289,12 @@ async def sesli_sor(
     istek_id = uuid.uuid4().hex[:8]
     ham_pcm = await request.body()
     sr = x_sample_rate if 8000 <= x_sample_rate <= 48000 else 16000
-    print(f"[{istek_id}][/sesli-sor] gelen_pcm_bayt={len(ham_pcm)} sr={sr}")
+    hiz = hiz_degerini_sinirla(durum_state["tts_hiz"])
+    print(f"[{istek_id}][/sesli-sor] gelen_pcm_bayt={len(ham_pcm)} sr={sr} hiz={hiz}x")
 
     if len(ham_pcm) < 1600:
         cevap = "Ses çok kısa, tuşa basılı tutup tekrar konuş."
-        yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm, istek_id=istek_id)
+        yanit_pcm = await metni_pcm_yap(cevap, max_pcm=x_max_pcm, istek_id=istek_id, hiz=hiz)
         if yanit_pcm:
             return Response(
                 content=yanit_pcm,
@@ -1312,13 +1332,13 @@ async def sesli_sor(
         durum_state["son_kayit_temiz_wav"] = wav_veri
         soru, cevap, komut = await gemini_sesli_yanitla(wav_veri, istek_id=istek_id)
 
-    cevap = cevabi_sigdir(cevap, x_max_pcm)
+    cevap = cevabi_sigdir(cevap, x_max_pcm, hiz=hiz)
 
     t_tts = time.perf_counter()
     limit_pcm = x_max_pcm if x_max_pcm and x_max_pcm > 0 else VARSAYILAN_MAX_PCM
     limit_pcm &= ~1
 
-    yanit_pcm = await metni_pcm_yap(cevap, max_pcm=0, istek_id=istek_id)
+    yanit_pcm = await metni_pcm_yap(cevap, max_pcm=0, istek_id=istek_id, hiz=hiz)
     for _tur in range(2):
         if not yanit_pcm or len(yanit_pcm) <= limit_pcm:
             break
@@ -1329,7 +1349,7 @@ async def sesli_sor(
         if kisa == cevap:
             break
         cevap = kisa
-        yanit_pcm = await metni_pcm_yap(cevap, max_pcm=0, istek_id=istek_id)
+        yanit_pcm = await metni_pcm_yap(cevap, max_pcm=0, istek_id=istek_id, hiz=hiz)
     if yanit_pcm and len(yanit_pcm) > limit_pcm:
         yanit_pcm = yanit_pcm[:limit_pcm]
     print(f"[{istek_id}][TTS] sure={time.perf_counter() - t_tts:.1f}s pcm_bayt={len(yanit_pcm)}")
@@ -1427,6 +1447,14 @@ async def panel_sifirla():
     return {"ok": True}
 
 
+@app.post("/panel-hiz")
+async def panel_hiz_ayarla(request: Request):
+    veri = await request.json()
+    hiz = hiz_degerini_sinirla(veri.get("hiz", 1.0))
+    durum_state["tts_hiz"] = hiz
+    return {"ok": True, "hiz": hiz}
+
+
 @app.post("/panel-ifade")
 async def panel_ifade_ayarla(request: Request):
     veri = await request.json()
@@ -1434,10 +1462,11 @@ async def panel_ifade_ayarla(request: Request):
     yeni_tur = str(veri.get("tur", "HAZIR")).upper()
     metin = str(veri.get("metin", "")).strip() or "Dinlemek için tuşa basılı tutun"
     seslendir = bool(veri.get("seslendir", False))
+    hiz = hiz_degerini_sinirla(veri.get("hiz", durum_state["tts_hiz"]))
 
     pcm = b""
     if seslendir and metin:
-        pcm = await metni_pcm_yap(metin)
+        pcm = await metni_pcm_yap(metin, hiz=hiz)
 
     hareket_ekle("MOD", f"Ekran modu değiştirildi: {yeni_tur} / {yeni_ifade} ({metin})")
     durum_guncelle(tur=yeni_tur, ifade=yeni_ifade, metin=metin, ses_pcm=pcm)
@@ -1450,10 +1479,61 @@ async def panel_mesaj_gonder(request: Request):
     metin = str(veri.get("metin", "")).strip()
     if not metin:
         return {"ok": False}
-    pcm = await metni_pcm_yap(metin)
-    hareket_ekle("DUYURU", f"Sesli duyuru gönderildi: \"{metin}\"")
+    hiz = hiz_degerini_sinirla(veri.get("hiz", durum_state["tts_hiz"]))
+    durum_state["tts_hiz"] = hiz
+
+    pcm = await metni_pcm_yap(metin, max_pcm=VARSAYILAN_MAX_PCM, hiz=hiz)
+    hareket_ekle("DUYURU", f"Sesli duyuru ({hiz:g}x): \"{metin}\"")
     durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=metin, ses_pcm=pcm)
-    return {"ok": True, "ses_bayt": len(pcm)}
+    return {"ok": True, "ses_bayt": len(pcm), "hiz": hiz}
+
+
+@app.post("/panel-yazili-sor")
+async def panel_yazili_sor(request: Request):
+    veri = await request.json()
+    soru = str(veri.get("soru", "")).strip()
+    if not soru:
+        return JSONResponse({"ok": False, "hata": "Boş soru"}, status_code=400)
+
+    seslendir = bool(veri.get("seslendir", True))
+    hiz = hiz_degerini_sinirla(veri.get("hiz", durum_state["tts_hiz"]))
+    durum_state["tts_hiz"] = hiz
+
+    istek_id = uuid.uuid4().hex[:8]
+    yeni_soru_icin_temizle(istek_id)
+
+    soru_sonuc, cevap, komut = await ai_yanit_uret(soru, wav_bytes=b"", istek_id=istek_id)
+    cevap = cevabi_sigdir(cevap, VARSAYILAN_MAX_PCM, hiz=hiz)
+
+    pcm = b""
+    if seslendir and cevap:
+        pcm = await metni_pcm_yap(cevap, max_pcm=VARSAYILAN_MAX_PCM, istek_id=istek_id, hiz=hiz)
+
+    durum_state["son_soru"] = soru_sonuc or soru
+    durum_state["son_cevap"] = cevap
+    hareket_ekle("SORU", f"[{istek_id}][YAZILI] {soru}")
+
+    if komut and komut != "YOK":
+        komutu_uygula(komut)
+        hareket_ekle("AI", f"[{istek_id}][{komut}] {cevap}")
+        if pcm:
+            durum_guncelle(ses_pcm=pcm)
+    else:
+        hareket_ekle("AI", f"[{istek_id}] {cevap}")
+        if seslendir and pcm:
+            durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=cevap, ses_pcm=pcm)
+        else:
+            durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=cevap)
+
+    return {
+        "ok": True,
+        "request_id": istek_id,
+        "soru": soru,
+        "cevap": cevap,
+        "komut": komut,
+        "hiz": hiz,
+        "ses_bayt": len(pcm),
+    }
 
 
 @app.post("/panel-hareket-temizle")
@@ -1476,6 +1556,7 @@ async def panel_durum():
         "tur": durum_state["tur"],
         "ifade": durum_state["ifade"],
         "metin": durum_state["metin"],
+        "tts_hiz": durum_state["tts_hiz"],
         "olay_saat": durum_state["son_olay_zamani"],
         "son_soru": durum_state["son_soru"],
         "son_cevap": durum_state["son_cevap"],
@@ -1575,6 +1656,7 @@ async def ana_sayfa():
     align-items: center;
     gap: 10px;
     margin-bottom: 12px;
+    flex-wrap: wrap;
   }
   .card-head h2 { font-size: 15px; margin: 0; color: #f1f5f9; }
   .sub { font-size: 12px; color: var(--muted); }
@@ -1617,6 +1699,7 @@ async def ana_sayfa():
     transition: 0.15s ease;
   }
   button:hover { border-color: var(--cyan); background: #1e293b; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
   button.active-mode {
     border-color: var(--cyan);
     background: rgba(6,182,212,0.18);
@@ -1630,8 +1713,51 @@ async def ana_sayfa():
   button.danger:hover { background: rgba(239,68,68,0.28); }
   button.sm { padding: 7px 11px; font-size: 12px; }
 
+  .tab-bar {
+    display: flex;
+    gap: 6px;
+    background: #0b0f17;
+    padding: 4px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+  }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 7px 12px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .tab-btn:hover { background: rgba(255,255,255,0.04); color: var(--text); border: none; }
+  .tab-btn.active {
+    background: rgba(6,182,212,0.2);
+    color: #67e8f9;
+  }
+
+  .speed-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    background: #0b0f17;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin-bottom: 12px;
+  }
+  .speed-label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .speed-btns { display: flex; flex-wrap: wrap; gap: 5px; }
+  .speed-btn {
+    padding: 5px 9px;
+    font-size: 11px;
+    border-radius: 7px;
+  }
+
   .input-group { display: flex; gap: 8px; margin-bottom: 10px; }
-  input {
+  input[type="text"], input:not([type]) {
     flex: 1;
     background: #0b0f17;
     border: 1px solid var(--border);
@@ -1641,6 +1767,30 @@ async def ana_sayfa():
     font-size: 13px;
   }
   input:focus { outline: none; border-color: var(--cyan); }
+
+  .check-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .check-row label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: #cbd5e1;
+  }
+  .ai-status {
+    font-size: 12px;
+    color: #38bdf8;
+    margin-top: 8px;
+    min-height: 16px;
+  }
 
   .active-msg {
     background: var(--card-2);
@@ -1780,17 +1930,55 @@ async def ana_sayfa():
 
       <div class="card">
         <div class="card-head">
-          <h2>İç Üniteye Sesli Duyuru Gönder</h2>
-          <button class="sm" onclick="hizliMesaj('Sentio ses sistemi aktif ve hazır.')">Hoparlör Testi</button>
+          <div class="tab-bar">
+            <button id="tabBtnDuyuru" class="tab-btn active" type="button" onclick="tabSec('duyuru')">Sesli Duyuru</button>
+            <button id="tabBtnAi" class="tab-btn" type="button" onclick="tabSec('ai')">Yazılı AI Sor</button>
+          </div>
+          <button class="sm" type="button" onclick="hizliMesaj('Sentio ses sistemi aktif ve hazır.')">Hoparlör Testi</button>
         </div>
-        <div class="input-group">
-          <input id="msgInput" placeholder="Örn: Kargoyu kapının önüne bırakabilirsiniz..." onkeydown="if(event.key==='Enter') mesajGonder()" />
-          <button class="success" onclick="mesajGonder()">Seslendir</button>
+
+        <div class="speed-bar">
+          <span class="speed-label">Konuşma Hızı:</span>
+          <div class="speed-btns" id="hizButonlari">
+            <button class="speed-btn" type="button" data-hiz="0.75" onclick="hizSec(0.75)">0.75x</button>
+            <button class="speed-btn active-mode" type="button" data-hiz="1" onclick="hizSec(1.0)">1.0x</button>
+            <button class="speed-btn" type="button" data-hiz="1.25" onclick="hizSec(1.25)">1.25x</button>
+            <button class="speed-btn" type="button" data-hiz="1.5" onclick="hizSec(1.5)">1.5x</button>
+            <button class="speed-btn" type="button" data-hiz="1.75" onclick="hizSec(1.75)">1.75x</button>
+            <button class="speed-btn" type="button" data-hiz="2" onclick="hizSec(2.0)">2.0x</button>
+          </div>
         </div>
-        <div class="btn-row">
-          <button class="sm" onclick="hizliMesaj('Hoş geldiniz, hemen kapıyı açıyorum.')">Hoş geldiniz</button>
-          <button class="sm" onclick="hizliMesaj('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.')">Kargoyu bırakın</button>
-          <button class="sm" onclick="hizliMesaj('Şu an müsait değilim, lütfen daha sonra tekrar geliniz.')">Müsait değilim</button>
+
+        <div id="tabDuyuru">
+          <div class="input-group">
+            <input id="msgInput" placeholder="Örn: Kargoyu kapının önüne bırakabilirsiniz..." onkeydown="if(event.key==='Enter') mesajGonder()" />
+            <button class="success" id="btnSeslendir" type="button" onclick="mesajGonder()">Seslendir</button>
+          </div>
+          <div class="btn-row">
+            <button class="sm" type="button" onclick="hizliMesaj('Hoş geldiniz, hemen kapıyı açıyorum.')">Hoş geldiniz</button>
+            <button class="sm" type="button" onclick="hizliMesaj('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.')">Kargoyu bırakın</button>
+            <button class="sm" type="button" onclick="hizliMesaj('Şu an müsait değilim, lütfen daha sonra tekrar geliniz.')">Müsait değilim</button>
+          </div>
+        </div>
+
+        <div id="tabAi" style="display:none;">
+          <div class="input-group">
+            <input id="aiInput" placeholder="Mikrofon yerine Sentio'ya yazılı soru veya komut yaz..." onkeydown="if(event.key==='Enter') aiYaziliSor()" />
+            <button class="primary" id="btnAiSor" type="button" onclick="aiYaziliSor()">Sor</button>
+          </div>
+          <div class="check-row">
+            <label>
+              <input id="aiSeslendirChk" type="checkbox" checked />
+              Cevabı iç üniteden seslendir
+            </label>
+            <span class="sub">Mikrofon yedeği</span>
+          </div>
+          <div class="btn-row">
+            <button class="sm" type="button" onclick="hizliAiSor('Bugün Gaziantep hava durumu nasıl?')">Hava durumu</button>
+            <button class="sm" type="button" onclick="hizliAiSor('Beşiktaş son maçı kaç kaç bitti?')">Beşiktaş son maç</button>
+            <button class="sm" type="button" onclick="hizliAiSor('Kapıya bak')">Kapıya bak</button>
+          </div>
+          <div id="aiDurum" class="ai-status"></div>
         </div>
       </div>
 
@@ -1859,6 +2047,8 @@ async def ana_sayfa():
 <script>
 let sonFotoSaat = "";
 let sonKayitSaat = "";
+let aktifHiz = 1.0;
+let hizYuklendi = false;
 let yenileniyor = false;
 
 function escHtml(str) {
@@ -1869,12 +2059,49 @@ function escHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+function tabSec(sekme) {
+  const duyuru = sekme === 'duyuru';
+  document.getElementById('tabDuyuru').style.display = duyuru ? 'block' : 'none';
+  document.getElementById('tabAi').style.display = duyuru ? 'none' : 'block';
+  document.getElementById('tabBtnDuyuru').classList.toggle('active', duyuru);
+  document.getElementById('tabBtnAi').classList.toggle('active', !duyuru);
+  if (duyuru) {
+    document.getElementById('msgInput').focus();
+  } else {
+    document.getElementById('aiInput').focus();
+  }
+}
+
+function hizButonlariniGuncelle(hiz) {
+  aktifHiz = Number(hiz) || 1.0;
+  document.querySelectorAll('#hizButonlari .speed-btn').forEach(btn => {
+    const v = Number(btn.getAttribute('data-hiz'));
+    btn.classList.toggle('active-mode', Math.abs(v - aktifHiz) < 0.01);
+  });
+}
+
+async function hizSec(hiz) {
+  hizButonlariniGuncelle(hiz);
+  try {
+    await fetch('/panel-hiz', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hiz: aktifHiz })
+    });
+  } catch (e) {}
+}
+
 async function yenile() {
   if (yenileniyor || document.hidden) return;
   yenileniyor = true;
   try {
     const r = await fetch('/panel-durum');
     const d = await r.json();
+
+    if (!hizYuklendi && d.tts_hiz) {
+      hizButonlariniGuncelle(d.tts_hiz);
+      hizYuklendi = true;
+    }
 
     const badge = document.getElementById('durumBadge');
     badge.textContent = d.tur + ' (' + d.ifade + ')';
@@ -1986,30 +2213,74 @@ async function modAyarla(tur, ifade, metin, seslendir) {
   await fetch('/panel-ifade', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tur, ifade, metin, seslendir })
+    body: JSON.stringify({ tur, ifade, metin, seslendir, hiz: aktifHiz })
   });
   yenile();
 }
 
 async function mesajGonder() {
   const inp = document.getElementById('msgInput');
-  if (!inp.value.trim()) return;
-  await fetch('/panel-mesaj', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ metin: inp.value })
-  });
-  inp.value = '';
-  yenile();
+  const metin = inp.value.trim();
+  if (!metin) return;
+  const btn = document.getElementById('btnSeslendir');
+  btn.disabled = true;
+  try {
+    await fetch('/panel-mesaj', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ metin, hiz: aktifHiz })
+    });
+    inp.value = '';
+    yenile();
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function hizliMesaj(metin) {
   await fetch('/panel-mesaj', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ metin })
+    body: JSON.stringify({ metin, hiz: aktifHiz })
   });
   yenile();
+}
+
+async function aiYaziliSor() {
+  const inp = document.getElementById('aiInput');
+  const soru = inp.value.trim();
+  if (!soru) return;
+
+  const btn = document.getElementById('btnAiSor');
+  const durum = document.getElementById('aiDurum');
+  const seslendir = document.getElementById('aiSeslendirChk').checked;
+
+  btn.disabled = true;
+  durum.textContent = 'Sentio düşünüyor...';
+  try {
+    const r = await fetch('/panel-yazili-sor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ soru, seslendir, hiz: aktifHiz })
+    });
+    const d = await r.json();
+    if (d.ok) {
+      inp.value = '';
+      durum.textContent = 'Sentio (' + d.hiz + 'x): ' + (d.cevap || '');
+      yenile();
+    } else {
+      durum.textContent = 'Hata: ' + (d.hata || 'Yanıt alınamadı');
+    }
+  } catch (e) {
+    durum.textContent = 'Bağlantı hatası oluştu.';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function hizliAiSor(soru) {
+  document.getElementById('aiInput').value = soru;
+  aiYaziliSor();
 }
 
 async function hareketTemizle() {
