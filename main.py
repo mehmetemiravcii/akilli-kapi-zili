@@ -179,9 +179,9 @@ def yeni_soru_icin_temizle(istek_id: str):
     durum_state["son_yanit_metin"] = ""
 
 
-# ==================== MENZIL ARTIRICI DRC + HAFIF HISIRTI FILTRESI ====================
+# ==================== SADECE SES YUKSELTME (SIFIR FILTRE / SIFIR DRC) ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """Konusma frekanslarini koruyarak sabit hisirtiyi dusurur, uzaktan gelen sesleri DRC + 97. yuzdelik ile one ceker."""
+    """Filtre veya kirpma yapmadan sadece DC kaymasini alir ve ham kaydin sesini sabit kazanc ile yukseltir."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
@@ -191,81 +191,16 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
 
     peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
-    if peak < 70.0 or rms < 8.0:
+    if peak < 60.0 or rms < 8.0:
         return b"", rms
 
-    # 1. Konusma bandini (100-8000 Hz) bozmadan sabit taban hisirtisini yumusakca dusur
-    n_fft, hop = 512, 128
-    if len(samples) >= n_fft * 4:
-        try:
-            win = np.hanning(n_fft).astype(np.float32)
-            pad_l = n_fft // 2
-            pad_r = n_fft + (hop - (len(samples) + pad_l) % hop) % hop
-            padded = np.pad(samples, (pad_l, pad_r), mode="constant")
-            n_frames = 1 + (len(padded) - n_fft) // hop
+    # Tonu bozmadan sadece sabit kazanc ile ses yukselt
+    ref = float(np.percentile(np.abs(samples), 99.5))
+    if ref > 20.0:
+        kazanc = max(1.0, min(8.0, 24000.0 / ref))
+        samples = np.clip(samples * kazanc, -32767.0, 32767.0)
 
-            frames = np.lib.stride_tricks.as_strided(
-                padded,
-                shape=(n_frames, n_fft),
-                strides=(padded.strides[0] * hop, padded.strides[0]),
-            ).copy()
-
-            spec = np.fft.rfft(frames * win, axis=1)
-            mag = np.abs(spec).astype(np.float32)
-            freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate))
-            hp_mask = np.clip((freqs - 60.0) / 50.0, 0.0, 1.0).astype(np.float32)
-
-            frame_e = np.mean(mag * mag, axis=1)
-            k = max(4, int(n_frames * 0.25))
-            sessiz_idx = np.argpartition(frame_e, k)[:k]
-            noise_mag = np.median(mag[sessiz_idx], axis=0).astype(np.float32)
-
-            gain = np.clip(1.0 - (1.15 * noise_mag) / (mag + 1e-6), 0.14, 1.0)
-            if n_frames >= 3:
-                gain[1:-1] = 0.25 * gain[:-2] + 0.50 * gain[1:-1] + 0.25 * gain[2:]
-            gain *= hp_mask[None, :]
-
-            temiz_frames = np.fft.irfft(spec * gain, n=n_fft, axis=1).astype(np.float32)
-            out = np.zeros(len(padded), dtype=np.float32)
-            wsum = np.zeros(len(padded), dtype=np.float32)
-            for i in range(n_frames):
-                s = i * hop
-                out[s:s + n_fft] += temiz_frames[i] * win
-                wsum[s:s + n_fft] += win * win
-
-            m = wsum > 1e-6
-            out[m] /= wsum[m]
-            samples = out[pad_l : pad_l + len(samples)]
-        except Exception as e:
-            print(f"[DSP HATA] {e!r}")
-
-    # 2. Zarf takibli yumusak kompresor (DRC): bosluklari pompalamadan kisik/uzak konusmayi one ceker
-    try:
-        win_env = max(160, int(sample_rate * 0.03))  # 30 ms pencere
-        sq = samples * samples
-        cs = np.cumsum(np.pad(sq, (win_env, 0), mode="constant"), dtype=np.float64)
-        env_rms = np.sqrt(np.maximum((cs[win_env:] - cs[:-win_env]) / float(win_env), 0.0)).astype(np.float32) + 1e-4
-
-        noise_env = float(np.percentile(env_rms, 20))
-        speech_env = float(np.percentile(env_rms, 95))
-        if speech_env > noise_env * 1.35:
-            # Sadece gurultu tabaninin ustundeki aktif konusma bolgelerine DRC uygula
-            aktif_w = np.clip((env_rms - noise_env * 1.25) / (noise_env * 0.90 + 40.0), 0.0, 1.0).astype(np.float32)
-            hedef_rms = 5200.0
-            istenen_kazanc = np.clip((hedef_rms / env_rms) ** 0.55, 0.55, 5.5).astype(np.float32)
-            drc_kazanc = 1.0 + aktif_w * (istenen_kazanc - 1.0)
-            samples = samples * drc_kazanc
-    except Exception as e:
-        print(f"[DRC HATA] {e!r}")
-
-    # 3. 97. yuzdelik normalizasyon + tanh yumusak tepe sinirlayici (ani tikirtilar sesi ezmez)
-    p97 = float(np.percentile(np.abs(samples), 97))
-    if p97 > 25.0:
-        kazanc = min(10.0, 12500.0 / p97)
-        samples = samples * kazanc
-        samples = 31000.0 * np.tanh(samples / 31000.0)
-
-    return np.clip(samples, -32767.0, 32767.0).astype("<i2").tobytes(), rms
+    return samples.astype("<i2").tobytes(), rms
 
 
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -1114,7 +1049,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     ham_sure = (len(ham_duzgun) // 2) / float(sr)
 
     temiz_pcm, rms = await asyncio.to_thread(pcm_on_isle, ham_duzgun, sr)
-    print(f"[{istek_id}][AUDIO-DRC] temiz_bayt={len(temiz_pcm)} rms={rms:.1f}")
+    print(f"[{istek_id}][AUDIO-BOOST] bayt={len(temiz_pcm)} rms={rms:.1f}")
 
     durum_state["son_kayit_ham_wav"] = ham_wav
     durum_state["son_kayit_saat"] = tr_tam_zaman()
@@ -1533,7 +1468,7 @@ async def ana_sayfa():
           </div>
           <div class="audio-item" id="temizKutu">
             <div class="audio-head">
-              <span>2. STT Kaydı (Menzil + DRC + Gemini Yedek)</span>
+              <span>2. STT Kaydı (Sadece Ses Yükseltilmiş)</span>
               <a id="temizIndir" href="/son-kayit-temiz.wav" download="sentio_temiz_kayit.wav">WAV İndir</a>
             </div>
             <audio id="temizAudio" controls preload="none"></audio>
