@@ -85,6 +85,15 @@ def tr_tarih_kisa() -> str:
     return f"{simdi.day} {aylar[simdi.month]} {simdi.year}"
 
 
+def tr_ay_yil() -> str:
+    aylar = [
+        "", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+        "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
+    ]
+    simdi = datetime.now(TR_TZ)
+    return f"{aylar[simdi.month]} {simdi.year}"
+
+
 def tr_tarih_uzun() -> str:
     simdi = datetime.now(TR_TZ)
     return f"{tr_tarih_kisa()}, saat {simdi.strftime('%H:%M')}"
@@ -220,19 +229,15 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
 
     samples = np.frombuffer(pcm_bytes[:n], dtype="<i2").astype(np.float32)
 
-    # 1. DC kaymasini sifirla
     samples -= float(np.mean(samples))
 
-    # 2. Dusuk frekansli ugultuyu bastir
     win = max(16, sample_rate // 100)
     if len(samples) > win:
         kernel = np.ones(win, dtype=np.float32) / float(win)
         samples = samples - np.convolve(samples, kernel, mode="same")
 
-    # 3. Sabit arka plan hisirtisini spektral olarak azalt
     samples = sabit_hisirti_temizle(samples)
 
-    # 4. Yuksek frekans PDM hisirtisini yumusat
     if len(samples) > 3:
         samples = np.convolve(samples, np.array([0.2, 0.6, 0.2], dtype=np.float32), mode="same")
 
@@ -242,7 +247,6 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
     if peak < 150.0 or rms < 25.0:
         return b"", rms
 
-    # 5. Bas ve sondaki bos sessizligi kirp
     esik = max(120.0, peak * 0.04)
     aktif = np.where(np.abs(samples) > esik)[0]
     if len(aktif) < sample_rate // 8:
@@ -253,7 +257,6 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
     son = min(len(samples), int(aktif[-1]) + pad)
     samples = samples[bas:son]
 
-    # 6. Ses seviyesini normalize et
     yeni_peak = float(np.max(np.abs(samples)))
     if yeni_peak > 80.0:
         kazanc = min(16.0, 26000.0 / yeni_peak)
@@ -435,7 +438,7 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
             (
                 "prompt",
                 "Sentio akıllı ev asistanı. Selamun aleyküm, merhaba. Gaziantep, Hatay, İstanbul, Ankara hava durumu nasıl? "
-                "Bugün veya yarın hava kaç derece? Saat kaç? Kapıya bak, fotoğraf çek, zili çal.",
+                "Beşiktaş, Galatasaray, Fenerbahçe son maç skoru kaç kaç bitti? Saat kaç? Kapıya bak, fotoğraf çek.",
             ),
             ("response_format", "json"),
         ]:
@@ -546,7 +549,7 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
                             {"role": "system", "content": sistem_talimati},
                             {"role": "user", "content": soru},
                         ],
-                        "temperature": 0.3,
+                        "temperature": 0.2,
                         "max_tokens": 220,
                     }).encode("utf-8")
 
@@ -597,6 +600,7 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, istek_id: str = ""
         return "", str(e)
 
 
+# ==================== GUNCEL WEB ARAMA (GOOGLE + TAVILY TARIH FILTRELI) ====================
 def canli_arama_gerekli_mi(metin: str) -> bool:
     if not metin:
         return False
@@ -604,63 +608,83 @@ def canli_arama_gerekli_mi(metin: str) -> bool:
     guncel_anahtarlar = [
         "hava", "derece", "sıcaklık", "yağmur", "kar ", "rüzgar",
         "maç", "skor", "kaç kaç", "puan", "lig", "fikstür", "derbi", "gol",
+        "son oynadığı", "son maç", "sıralama", "lider kim", "transfer", "kaçta", "hangi kanal",
         "dolar", "euro", "altın", "gram", "kur", "borsa", "bitcoin",
         "haber", "gündem", "son dakika", "bugün", "yarın", "dün", "bu hafta",
         "kim kazandı", "ne zaman", "saat kaç", "fiyat", "seçim", "deprem",
-        "vizyonda", "nöbetçi eczane",
+        "vizyonda", "nöbetçi eczane", "güncel", "sonuç",
     ]
     return any(k in m for k in guncel_anahtarlar)
 
 
 def arama_sorgusu_hazirla(transkript: str) -> str:
+    """Gun bazli sorularda tam gun, mac/haber sorularinda ay-yil ekler (eski sezon/hafta karismasini onler)."""
     m = transkript.lower()
-    if any(w in m for w in ["bugün", "yarın", "dün", "bu hafta", "güncel", "son"]):
+    if any(w in m for w in ["bugün", "yarın", "dün", "hava", "derece", "sıcaklık", "nöbetçi eczane"]):
         return f"{transkript} {tr_tarih_kisa()}"
+    if any(w in m for w in ["maç", "skor", "kaç kaç", "son", "bu hafta", "güncel", "puan", "haber", "gündem", "kur", "dolar", "euro", "altın"]):
+        return f"{transkript} {tr_ay_yil()}"
     return transkript
 
 
-async def tavily_web_ara(sorgu: str, istek_id: str = "") -> str:
+def tavily_web_ara_sync(sorgu: str, istek_id: str = "") -> str:
+    """Son 7 gun (bulunamazsa son 30 gun) filtreli, yayin tarihine gore sirali Tavily aramasi."""
     if not TAVILY_API_KEY or not sorgu:
         return ""
 
-    def _ara() -> str:
-        payload = json.dumps({
-            "api_key": TAVILY_API_KEY,
-            "query": sorgu,
-            "search_depth": "basic",
-            "include_answer": True,
-            "max_results": 5,
-        }).encode("utf-8")
+    for zaman_araligi in ("week", "month"):
+        try:
+            payload = json.dumps({
+                "api_key": TAVILY_API_KEY,
+                "query": sorgu,
+                "search_depth": "advanced",
+                "time_range": zaman_araligi,
+                "include_answer": False,
+                "max_results": 6,
+            }).encode("utf-8")
 
-        req = urllib.request.Request(
-            "https://api.tavily.com/search",
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "SentioAssistant/1.0",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            if resp.status == 200:
-                veri = json.loads(resp.read().decode("utf-8"))
-                parcalar = []
-                ozet = str(veri.get("answer", "")).strip()
-                if ozet:
-                    parcalar.append(f"Özet: {ozet}")
-                for r in veri.get("results", [])[:4]:
-                    baslik = str(r.get("title", "")).strip()
-                    icerik = str(r.get("content", "")).strip()[:320]
-                    if icerik:
-                        parcalar.append(f"- {baslik}: {icerik}")
-                return "\n".join(parcalar)
-        return ""
+            req = urllib.request.Request(
+                "https://api.tavily.com/search",
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "SentioAssistant/1.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=9.0) as resp:
+                if resp.status == 200:
+                    veri = json.loads(resp.read().decode("utf-8"))
+                    sonuclar = veri.get("results", []) or []
+                    if not sonuclar:
+                        continue
 
-    try:
-        return await asyncio.to_thread(_ara)
-    except Exception as e:
-        print(f"[{istek_id}][TAVILY HATA] {e}")
-        return ""
+                    # Yayin tarihi olan ve en yeni sonuclari ustte sirala
+                    sonuclar.sort(
+                        key=lambda r: str(r.get("published_date") or ""),
+                        reverse=True,
+                    )
+
+                    parcalar = []
+                    for r in sonuclar[:5]:
+                        tarih = str(r.get("published_date") or "").strip()[:16]
+                        baslik = str(r.get("title", "")).strip()
+                        icerik = str(r.get("content", "")).strip()[:440]
+                        if icerik:
+                            t_etiket = f"[Tarih: {tarih}] " if tarih else ""
+                            parcalar.append(f"- {t_etiket}{baslik}: {icerik}")
+
+                    if parcalar:
+                        print(f"[{istek_id}][TAVILY] range={zaman_araligi} sorgu='{sorgu}' sonuc={len(parcalar)}")
+                        return "\n".join(parcalar)
+        except Exception as e:
+            print(f"[{istek_id}][TAVILY HATA range={zaman_araligi}] {e}")
+
+    return ""
+
+
+async def tavily_web_ara(sorgu: str, istek_id: str = "") -> str:
+    return await asyncio.to_thread(tavily_web_ara_sync, sorgu, istek_id)
 
 
 # ==================== CIHAZ KOMUT ALGILAYICI & GEMINI YANIT MOTORU ====================
@@ -797,12 +821,22 @@ def gemini_modellerini_kesfet(client, zorla: bool = False) -> list[str]:
     return ADAY_MODELLER
 
 
-def modelleri_sirala() -> list[str]:
+def modelleri_sirala(arama_gerekli: bool = False) -> list[str]:
     simdi = time.time()
     uygun = [m for m in ADAY_MODELLER if MODEL_COOLDOWN.get(m, 0.0) <= simdi]
     if not uygun:
         uygun = list(ADAY_MODELLER)
-    if AKTIF_MODEL in uygun:
+
+    if arama_gerekli:
+        # Canli Google aramasinda standart Flash modelleri Flash-Lite'tan daha isabetlidir
+        uygun.sort(
+            key=lambda m: (
+                0 if ("flash" in m.lower() and "lite" not in m.lower() and "preview" not in m.lower()) else
+                1 if ("flash" in m.lower() and "lite" not in m.lower()) else
+                2
+            )
+        )
+    elif AKTIF_MODEL in uygun:
         uygun.remove(AKTIF_MODEL)
         uygun.insert(0, AKTIF_MODEL)
     return uygun
@@ -820,6 +854,22 @@ def _model_icin_dusunme(model_adi: str):
         return types.ThinkingConfig(thinking_level=THINKING_SEVIYE)
     except Exception:
         return None
+
+
+def _grounding_kullanildi_mi(yanit) -> bool:
+    """Gemini yanitinda gercekten canli Google aramasi yapilip yapilmadigini kontrol eder."""
+    try:
+        candidates = getattr(yanit, "candidates", None) or []
+        if not candidates:
+            return False
+        gm = getattr(candidates[0], "grounding_metadata", None)
+        if not gm:
+            return False
+        queries = getattr(gm, "web_search_queries", None) or []
+        chunks = getattr(gm, "grounding_chunks", None) or []
+        return bool(queries or chunks)
+    except Exception:
+        return False
 
 
 async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[str, str, str]:
@@ -842,15 +892,18 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
             return transkript, komut_yaniti, komut_kodu
 
     guncel_soru = canli_arama_gerekli_mi(transkript)
-    web_baglam = ""
-    if transkript and TAVILY_API_KEY and guncel_soru:
-        t_web = time.perf_counter()
-        web_baglam = await tavily_web_ara(arama_sorgusu_hazirla(transkript), istek_id=istek_id)
-        print(f"[{istek_id}][TAVILY] sure={time.perf_counter() - t_web:.1f}s")
+    tavily_cache = {"baglam": ""}
+
+    def _tavily_getir_sync() -> str:
+        if not tavily_cache["baglam"] and transkript and TAVILY_API_KEY:
+            tavily_cache["baglam"] = tavily_web_ara_sync(arama_sorgusu_hazirla(transkript), istek_id=istek_id)
+        return tavily_cache["baglam"]
 
     sohbet_talimati = (
-        f"Sen Sentio adında samimi, akıllı bir kapı zili ve ev asistanı robotsun. Şu anki tarih ve saat: {tr_tarih_uzun()}. "
+        f"Sen Sentio adında samimi, akıllı bir kapı zili ve ev asistanı robotsun. Şu anki kesin tarih ve saat: {tr_tarih_uzun()}. "
         "Selamlaşmalara, sohbete ve sorulara doğal, sıcak, net Türkçe yanıt ver. "
+        "Güncel maç skoru, hava durumu, kur veya haber sorularında mutlaka bugünün tarihine en yakın en son sonucu ver; "
+        "1-2 hafta önceki eski maçları veya geçmiş sezon skorlarını kesinlikle son maç gibi sunma. "
         "Kullanıcı metni ses tanımadan geldiği için ufak harf veya telaffuz hatalarını bağlamdan sessizce düzelt. "
         "Sadece ve sadece cümle tamamen anlamsız harf yığınıysa uydurma yapma ve "
         f"'{ANLASILMADI_MESAJI}' yaz. "
@@ -868,9 +921,15 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
     async def _groq_yedek_dene() -> str:
         if transkript and GROQ_API_KEY:
+            baglam = tavily_cache["baglam"]
+            if guncel_soru and not baglam and TAVILY_API_KEY:
+                baglam = await tavily_web_ara(arama_sorgusu_hazirla(transkript), istek_id=istek_id)
+                tavily_cache["baglam"] = baglam
+
             yedek_istek = (
-                f"Soru: {transkript}\n\nGüncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}"
-                if web_baglam
+                f"Bugünün tarihi: {tr_tarih_uzun()}.\nSoru: {transkript}\n\n"
+                f"Güncel Web Sonuçları (tarihe dikkat ederek en yeni sonucu seç):\n{baglam}"
+                if baglam
                 else transkript
             )
             yanit, err = await groq_metin_yanitla(yedek_istek, sohbet_talimati, istek_id=istek_id)
@@ -891,7 +950,7 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
         hatalar_ozet: list[str] = []
 
         for tur in range(2):
-            for model_adi in modelleri_sirala():
+            for model_adi in modelleri_sirala(arama_gerekli=guncel_soru):
                 thinking = _model_icin_dusunme(model_adi)
                 araclar_aktif = True
 
@@ -901,14 +960,26 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                             istek_metni = transkript
                             araclar = None
 
-                            if web_baglam:
-                                istek_metni = (
-                                    f"Soru: {transkript}\n\n"
-                                    f"Güncel Web Bilgileri ({tr_tarih_kisa()}):\n{web_baglam}\n\n"
-                                    "Yukarıdaki güncel verilere dayanarak soruyu doğrudan ve doğru şekilde yanıtla."
-                                )
-                            elif guncel_soru and araclar_aktif:
-                                araclar = [types.Tool(google_search=types.GoogleSearch())]
+                            if guncel_soru:
+                                if araclar_aktif:
+                                    # 1. Oncelik: Gemini canli Google Arama (en guncel indeks)
+                                    araclar = [types.Tool(google_search=types.GoogleSearch())]
+                                    istek_metni = (
+                                        f"Bugünün tarihi: {tr_tarih_uzun()}.\n"
+                                        f"Soru: {transkript}\n"
+                                        "Mutlaka Google araması yaparak bugüne en yakın, en son gerçekleşmiş tarihli kesin sonucu bul. "
+                                        "Tarihleri karşılaştır; eski haftalara veya geçmiş sezonlara ait sonuçları verme."
+                                    )
+                                else:
+                                    # 2. Oncelik: Google Search hata verirse son 7 gun filtreli Tavily baglami
+                                    baglam = _tavily_getir_sync()
+                                    if baglam:
+                                        istek_metni = (
+                                            f"Bugünün tarihi: {tr_tarih_uzun()}.\n"
+                                            f"Soru: {transkript}\n\n"
+                                            f"Son Web Sonuçları (tarihi bugüne en yakın sonucu esas al):\n{baglam}\n\n"
+                                            "Yukarıdaki en güncel tarihli sonuca göre soruyu kısa ve net yanıtla."
+                                        )
 
                             cfg = types.GenerateContentConfig(
                                 system_instruction=sohbet_talimati,
@@ -920,6 +991,15 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
                                 contents=istek_metni,
                                 config=cfg,
                             )
+
+                            # Canli arama gereken soruda Google Search tetiklenmediyse Tavily ile dogrula
+                            if guncel_soru and araclar_aktif:
+                                grounded = _grounding_kullanildi_mi(yanit)
+                                print(f"[{istek_id}][ARAMA] model={model_adi} google_grounded={grounded}")
+                                if not grounded and TAVILY_API_KEY and deneme == 0:
+                                    araclar_aktif = False
+                                    continue
+
                             AKTIF_MODEL = model_adi
                             cevap = temiz_ses_metni(yanit.text or "")
                             if cevap:
@@ -986,12 +1066,12 @@ async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[st
 
     try:
         t_gem = time.perf_counter()
-        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=24.0)
+        sonuc = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=26.0)
         durum_state["son_hata"] = ""
         print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} sure={time.perf_counter() - t_gem:.1f}s")
         return sonuc
     except asyncio.TimeoutError:
-        durum_state["son_hata"] = "Gemini zaman aşımı (24 sn)"
+        durum_state["son_hata"] = "Gemini zaman aşımı (26 sn)"
         hareket_ekle("HATA", f"[{istek_id}] Gemini zaman aşımı, Groq yedeğe geçildi")
         yedek_cevap = await _groq_yedek_dene()
         if yedek_cevap:
@@ -1213,7 +1293,6 @@ async def sesli_sor(
 
     yeni_soru_icin_temizle(istek_id)
 
-    # Bilgisayardan dinleyebilmek icin ESP32'den gelen ham kaydi WAV olarak sakla
     ham_duzgun = ham_pcm[: (len(ham_pcm) & ~1)]
     ham_wav = pcm_to_wav(ham_duzgun, sr)
     ham_sure = (len(ham_duzgun) // 2) / float(sr)
@@ -1815,13 +1894,12 @@ async function yenile() {
     groqBadge.className = d.groq_hazir ? 'pill ai-ok' : 'pill ai-warn';
 
     const tavilyBadge = document.getElementById('tavilyBadge');
-    tavilyBadge.textContent = d.tavily_hazir ? 'Tavily Web: Aktif' : 'Web: Google Arama';
+    tavilyBadge.textContent = d.tavily_hazir ? 'Web: Google + Tavily' : 'Web: Google Arama';
     tavilyBadge.className = 'pill ai-ok';
 
     document.getElementById('saatBilgi').textContent = 'Sunucu Saati: ' + d.saat;
     document.getElementById('durumMetin').textContent = 'Aktif Ekran Mesajı: ' + d.metin;
 
-    // Mikrofon kaydi oynaticilarini yalnizca yeni kayit geldiginde guncelle
     const kayitBos = document.getElementById('kayitBos');
     const kayitKutu = document.getElementById('kayitKutu');
     const temizKutu = document.getElementById('temizKutu');
