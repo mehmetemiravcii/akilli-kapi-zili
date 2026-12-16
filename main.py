@@ -179,9 +179,9 @@ def yeni_soru_icin_temizle(istek_id: str):
     durum_state["son_yanit_metin"] = ""
 
 
-# ==================== KONUSMA DOSTU HAFIF SES ISLEME ====================
+# ==================== MENZIL ARTIRICI DRC + HAFIF HISIRTI FILTRESI ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """Konusma frekanslarini (100-8000 Hz) bozmadan ve sureyi kirpmadan sabit hisirtiyi yumusatip normalize eder."""
+    """Konusma frekanslarini koruyarak sabit hisirtiyi dusurur, uzaktan gelen sesleri DRC + 97. yuzdelik ile one ceker."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
@@ -191,9 +191,10 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
 
     peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
-    if peak < 80.0 or rms < 10.0:
+    if peak < 70.0 or rms < 8.0:
         return b"", rms
 
+    # 1. Konusma bandini (100-8000 Hz) bozmadan sabit taban hisirtisini yumusakca dusur
     n_fft, hop = 512, 128
     if len(samples) >= n_fft * 4:
         try:
@@ -212,8 +213,6 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
             spec = np.fft.rfft(frames * win, axis=1)
             mag = np.abs(spec).astype(np.float32)
             freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate))
-
-            # Sadece 100 Hz alti dip ugultuyu azalt; tum unsuz harfleri (8000 Hz'e kadar) koru
             hp_mask = np.clip((freqs - 60.0) / 50.0, 0.0, 1.0).astype(np.float32)
 
             frame_e = np.mean(mag * mag, axis=1)
@@ -240,12 +239,33 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
         except Exception as e:
             print(f"[DSP HATA] {e!r}")
 
-    yeni_peak = float(np.max(np.abs(samples)))
-    if yeni_peak > 40.0:
-        kazanc = min(12.0, 26000.0 / yeni_peak)
-        samples = np.clip(samples * kazanc, -32767.0, 32767.0)
+    # 2. Zarf takibli yumusak kompresor (DRC): bosluklari pompalamadan kisik/uzak konusmayi one ceker
+    try:
+        win_env = max(160, int(sample_rate * 0.03))  # 30 ms pencere
+        sq = samples * samples
+        cs = np.cumsum(np.pad(sq, (win_env, 0), mode="constant"), dtype=np.float64)
+        env_rms = np.sqrt(np.maximum((cs[win_env:] - cs[:-win_env]) / float(win_env), 0.0)).astype(np.float32) + 1e-4
 
-    return samples.astype("<i2").tobytes(), rms
+        noise_env = float(np.percentile(env_rms, 20))
+        speech_env = float(np.percentile(env_rms, 95))
+        if speech_env > noise_env * 1.35:
+            # Sadece gurultu tabaninin ustundeki aktif konusma bolgelerine DRC uygula
+            aktif_w = np.clip((env_rms - noise_env * 1.25) / (noise_env * 0.90 + 40.0), 0.0, 1.0).astype(np.float32)
+            hedef_rms = 5200.0
+            istenen_kazanc = np.clip((hedef_rms / env_rms) ** 0.55, 0.55, 5.5).astype(np.float32)
+            drc_kazanc = 1.0 + aktif_w * (istenen_kazanc - 1.0)
+            samples = samples * drc_kazanc
+    except Exception as e:
+        print(f"[DRC HATA] {e!r}")
+
+    # 3. 97. yuzdelik normalizasyon + tanh yumusak tepe sinirlayici (ani tikirtilar sesi ezmez)
+    p97 = float(np.percentile(np.abs(samples), 97))
+    if p97 > 25.0:
+        kazanc = min(10.0, 12500.0 / p97)
+        samples = samples * kazanc
+        samples = 31000.0 * np.tanh(samples / 31000.0)
+
+    return np.clip(samples, -32767.0, 32767.0).astype("<i2").tobytes(), rms
 
 
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -371,7 +391,6 @@ def transkript_gecerli_mi(metin: str) -> bool:
 
 
 async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool, bool]:
-    """(transkript, stt_ok, dusuk_guven) dondurur."""
     if not GROQ_API_KEY:
         return "", False, True
 
@@ -427,7 +446,6 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool,
 
 
 async def gemini_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
-    """Whisper hisirtida zorlandiginda Gemini'nin dogrudan sesi dinleyip metne dokmesi."""
     if not GEMINI_API_KEY or not wav_bytes:
         return ""
 
@@ -958,9 +976,8 @@ async def gemini_sesli_yanitla(temiz_wav: bytes, ham_wav: bytes = b"", istek_id:
     t_stt = time.perf_counter()
     transkript, stt_ok, dusuk_guven = await groq_ses_coz(temiz_wav, istek_id=istek_id)
 
-    # Whisper hisirtidan dolayi dusuk guven verdiyse Gemini dogrudan sesi dinlesin
     if (dusuk_guven or not transkript) and GEMINI_API_KEY:
-        gem_metin = await gemini_ses_coz(ham_wav or temiz_wav, istek_id=istek_id)
+        gem_metin = await gemini_ses_coz(temiz_wav or ham_wav, istek_id=istek_id)
         if gem_metin:
             transkript = gem_metin
             stt_ok = True
@@ -968,7 +985,7 @@ async def gemini_sesli_yanitla(temiz_wav: bytes, ham_wav: bytes = b"", istek_id:
     print(f"[{istek_id}][STT] ok={stt_ok} dusuk={dusuk_guven} transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
     if stt_ok and not transkript:
         return "", ANLASILMADI_MESAJI, "YOK"
-    return await ai_yanit_uret(transkript, wav_bytes=(ham_wav or temiz_wav), istek_id=istek_id)
+    return await ai_yanit_uret(transkript, wav_bytes=(temiz_wav or ham_wav), istek_id=istek_id)
 
 
 # ==================== DIAGNOSTIK & KAYIT UC NOKTALARI ====================
@@ -1097,7 +1114,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     ham_sure = (len(ham_duzgun) // 2) / float(sr)
 
     temiz_pcm, rms = await asyncio.to_thread(pcm_on_isle, ham_duzgun, sr)
-    print(f"[{istek_id}][AUDIO-DSP] temiz_bayt={len(temiz_pcm)} rms={rms:.1f}")
+    print(f"[{istek_id}][AUDIO-DRC] temiz_bayt={len(temiz_pcm)} rms={rms:.1f}")
 
     durum_state["son_kayit_ham_wav"] = ham_wav
     durum_state["son_kayit_saat"] = tr_tam_zaman()
@@ -1516,7 +1533,7 @@ async def ana_sayfa():
           </div>
           <div class="audio-item" id="temizKutu">
             <div class="audio-head">
-              <span>2. STT Kaydı (Dengeli + Gemini Yedek)</span>
+              <span>2. STT Kaydı (Menzil + DRC + Gemini Yedek)</span>
               <a id="temizIndir" href="/son-kayit-temiz.wav" download="sentio_temiz_kayit.wav">WAV İndir</a>
             </div>
             <audio id="temizAudio" controls preload="none"></audio>
