@@ -179,20 +179,73 @@ def yeni_soru_icin_temizle(istek_id: str):
     durum_state["son_yanit_metin"] = ""
 
 
-# ==================== SIFIR FILTRE / SIFIR KIRPMA SES MOTORU ====================
+# ==================== KONUSMA DOSTU HAFIF SES ISLEME ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """ESP32'den gelen sese hicbir filtre veya kirpma uygulamadan oldugu gibi Whisper'a verir."""
+    """Konusma frekanslarini (100-8000 Hz) bozmadan ve sureyi kirpmadan sabit hisirtiyi yumusatip normalize eder."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
 
     samples = np.frombuffer(pcm_bytes[:n], dtype="<i2").astype(np.float32)
     samples -= float(np.mean(samples))
+
+    peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
-    if rms < 10.0:
+    if peak < 80.0 or rms < 10.0:
         return b"", rms
 
-    return np.clip(samples, -32767.0, 32767.0).astype("<i2").tobytes(), rms
+    n_fft, hop = 512, 128
+    if len(samples) >= n_fft * 4:
+        try:
+            win = np.hanning(n_fft).astype(np.float32)
+            pad_l = n_fft // 2
+            pad_r = n_fft + (hop - (len(samples) + pad_l) % hop) % hop
+            padded = np.pad(samples, (pad_l, pad_r), mode="constant")
+            n_frames = 1 + (len(padded) - n_fft) // hop
+
+            frames = np.lib.stride_tricks.as_strided(
+                padded,
+                shape=(n_frames, n_fft),
+                strides=(padded.strides[0] * hop, padded.strides[0]),
+            ).copy()
+
+            spec = np.fft.rfft(frames * win, axis=1)
+            mag = np.abs(spec).astype(np.float32)
+            freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate))
+
+            # Sadece 100 Hz alti dip ugultuyu azalt; tum unsuz harfleri (8000 Hz'e kadar) koru
+            hp_mask = np.clip((freqs - 60.0) / 50.0, 0.0, 1.0).astype(np.float32)
+
+            frame_e = np.mean(mag * mag, axis=1)
+            k = max(4, int(n_frames * 0.25))
+            sessiz_idx = np.argpartition(frame_e, k)[:k]
+            noise_mag = np.median(mag[sessiz_idx], axis=0).astype(np.float32)
+
+            gain = np.clip(1.0 - (1.15 * noise_mag) / (mag + 1e-6), 0.14, 1.0)
+            if n_frames >= 3:
+                gain[1:-1] = 0.25 * gain[:-2] + 0.50 * gain[1:-1] + 0.25 * gain[2:]
+            gain *= hp_mask[None, :]
+
+            temiz_frames = np.fft.irfft(spec * gain, n=n_fft, axis=1).astype(np.float32)
+            out = np.zeros(len(padded), dtype=np.float32)
+            wsum = np.zeros(len(padded), dtype=np.float32)
+            for i in range(n_frames):
+                s = i * hop
+                out[s:s + n_fft] += temiz_frames[i] * win
+                wsum[s:s + n_fft] += win * win
+
+            m = wsum > 1e-6
+            out[m] /= wsum[m]
+            samples = out[pad_l : pad_l + len(samples)]
+        except Exception as e:
+            print(f"[DSP HATA] {e!r}")
+
+    yeni_peak = float(np.max(np.abs(samples)))
+    if yeni_peak > 40.0:
+        kazanc = min(12.0, 26000.0 / yeni_peak)
+        samples = np.clip(samples * kazanc, -32767.0, 32767.0)
+
+    return samples.astype("<i2").tobytes(), rms
 
 
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -296,7 +349,7 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "", hiz: f
         return b""
 
 
-# ==================== GROQ WHISPER + OTOMATIK GROQ LLM ====================
+# ==================== GROQ WHISPER (GUVEN KONTROLLU) + GEMINI STT ====================
 WHISPER_HAYALETLER = (
     "altyazı",
     "izlediğiniz için teşekkür",
@@ -317,11 +370,12 @@ def transkript_gecerli_mi(metin: str) -> bool:
     return True
 
 
-async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]:
+async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool, bool]:
+    """(transkript, stt_ok, dusuk_guven) dondurur."""
     if not GROQ_API_KEY:
-        return "", False
+        return "", False, True
 
-    def _transcribe(model_adi: str) -> str:
+    def _transcribe(model_adi: str) -> tuple[str, bool]:
         boundary = f"----SentioBoundary{uuid.uuid4().hex}"
         crlf = b"\r\n"
         body = bytearray()
@@ -332,7 +386,7 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
             ("model", model_adi),
             ("language", "tr"),
             ("temperature", "0"),
-            ("response_format", "json"),
+            ("response_format", "verbose_json"),
         ]:
             body.extend(f"--{boundary}".encode() + crlf)
             body.extend(f'Content-Disposition: form-data; name="{k}"'.encode() + crlf + crlf)
@@ -347,17 +401,68 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
         )
         with urllib.request.urlopen(req, timeout=18.0) as resp:
             if resp.status == 200:
-                metin = str(json.loads(resp.read().decode("utf-8")).get("text", "")).strip()
-                return metin if transkript_gecerli_mi(metin) else ""
+                veri = json.loads(resp.read().decode("utf-8"))
+                metin = str(veri.get("text", "")).strip()
+                segler = veri.get("segments") or []
+                dusuk_guven = False
+                if segler:
+                    ort_logprob = sum(float(s.get("avg_logprob", -0.3)) for s in segler) / len(segler)
+                    max_no_speech = max(float(s.get("no_speech_prob", 0.0)) for s in segler)
+                    print(f"[{istek_id}][WHISPER] metin='{metin}' logprob={ort_logprob:.2f} no_speech={max_no_speech:.2f}")
+                    if ort_logprob < -0.68 or max_no_speech > 0.55:
+                        dusuk_guven = True
+                if not transkript_gecerli_mi(metin):
+                    return "", True
+                return metin, dusuk_guven
         raise RuntimeError(f"Groq STT HTTP {resp.status}")
 
     for model_adi in ("whisper-large-v3", "whisper-large-v3-turbo"):
         try:
-            return await asyncio.to_thread(_transcribe, model_adi), True
+            metin, dusuk = await asyncio.to_thread(_transcribe, model_adi)
+            return metin, True, dusuk
         except Exception as e:
             print(f"[{istek_id}][GROQ STT {model_adi} HATA] {e}")
             await asyncio.sleep(0.3)
-    return "", False
+    return "", False, True
+
+
+async def gemini_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
+    """Whisper hisirtida zorlandiginda Gemini'nin dogrudan sesi dinleyip metne dokmesi."""
+    if not GEMINI_API_KEY or not wav_bytes:
+        return ""
+
+    def _run() -> str:
+        client = gemini_istemcisi()
+        gemini_modellerini_kesfet(client, zorla=False)
+        for model_adi in modelleri_sirala()[:2]:
+            try:
+                yanit = client.models.generate_content(
+                    model=model_adi,
+                    contents=[
+                        types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                        "Bu ses kaydında arka planda hışırtı olabilir. Sadece konuşan kişinin Türkçe olarak söylediği tam cümleyi yaz. Başka hiçbir yorum ekleme; insan konuşması yoksa boş bırak.",
+                    ],
+                    config=types.GenerateContentConfig(thinking_config=_model_icin_dusunme(model_adi)),
+                )
+                metin = temiz_ses_metni(yanit.text or "")
+                if transkript_gecerli_mi(metin):
+                    print(f"[{istek_id}][GEMINI-STT] model={model_adi} metin='{metin}'")
+                    return metin
+            except Exception as e:
+                h = str(e).lower()
+                print(f"[{istek_id}][GEMINI-STT {model_adi} HATA] {e}")
+                if "404" in h or "not_found" in h or "not found" in h:
+                    EMEKLI_MODELLER.add(model_adi)
+                    if model_adi in ADAY_MODELLER:
+                        ADAY_MODELLER.remove(model_adi)
+                elif "429" in h or "resource_exhausted" in h or "quota" in h:
+                    MODEL_COOLDOWN[model_adi] = time.time() + 120
+        return ""
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_run), timeout=14.0)
+    except Exception:
+        return ""
 
 
 def _groq_modellerini_getir(zorla: bool = False) -> list[str]:
@@ -849,13 +954,21 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
         return transkript, (SUNUCU_GECIKTI_MESAJI if transkript else ANLASILMADI_MESAJI), "YOK"
 
 
-async def gemini_sesli_yanitla(wav_bytes: bytes, istek_id: str = "") -> tuple[str, str, str]:
+async def gemini_sesli_yanitla(temiz_wav: bytes, ham_wav: bytes = b"", istek_id: str = "") -> tuple[str, str, str]:
     t_stt = time.perf_counter()
-    transkript, stt_ok = await groq_ses_coz(wav_bytes, istek_id=istek_id)
-    print(f"[{istek_id}][STT] ok={stt_ok} transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
+    transkript, stt_ok, dusuk_guven = await groq_ses_coz(temiz_wav, istek_id=istek_id)
+
+    # Whisper hisirtidan dolayi dusuk guven verdiyse Gemini dogrudan sesi dinlesin
+    if (dusuk_guven or not transkript) and GEMINI_API_KEY:
+        gem_metin = await gemini_ses_coz(ham_wav or temiz_wav, istek_id=istek_id)
+        if gem_metin:
+            transkript = gem_metin
+            stt_ok = True
+
+    print(f"[{istek_id}][STT] ok={stt_ok} dusuk={dusuk_guven} transkript='{transkript}' sure={time.perf_counter() - t_stt:.1f}s")
     if stt_ok and not transkript:
         return "", ANLASILMADI_MESAJI, "YOK"
-    return await ai_yanit_uret(transkript, wav_bytes=wav_bytes, istek_id=istek_id)
+    return await ai_yanit_uret(transkript, wav_bytes=(ham_wav or temiz_wav), istek_id=istek_id)
 
 
 # ==================== DIAGNOSTIK & KAYIT UC NOKTALARI ====================
@@ -984,7 +1097,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     ham_sure = (len(ham_duzgun) // 2) / float(sr)
 
     temiz_pcm, rms = await asyncio.to_thread(pcm_on_isle, ham_duzgun, sr)
-    print(f"[{istek_id}][AUDIO-RAW] bayt={len(temiz_pcm)} rms={rms:.1f}")
+    print(f"[{istek_id}][AUDIO-DSP] temiz_bayt={len(temiz_pcm)} rms={rms:.1f}")
 
     durum_state["son_kayit_ham_wav"] = ham_wav
     durum_state["son_kayit_saat"] = tr_tam_zaman()
@@ -996,7 +1109,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     else:
         wav_veri = pcm_to_wav(temiz_pcm, sr)
         durum_state["son_kayit_temiz_wav"] = wav_veri
-        soru, cevap, komut = await gemini_sesli_yanitla(wav_veri, istek_id=istek_id)
+        soru, cevap, komut = await gemini_sesli_yanitla(wav_veri, ham_wav=ham_wav, istek_id=istek_id)
 
     cevap = cevabi_sigdir(cevap, x_max_pcm, hiz=hiz)
     limit_pcm = (x_max_pcm if x_max_pcm and x_max_pcm > 0 else VARSAYILAN_MAX_PCM) & ~1
@@ -1403,7 +1516,7 @@ async def ana_sayfa():
           </div>
           <div class="audio-item" id="temizKutu">
             <div class="audio-head">
-              <span>2. Whisper'a Giden Kayıt (Sıfır Filtre)</span>
+              <span>2. STT Kaydı (Dengeli + Gemini Yedek)</span>
               <a id="temizIndir" href="/son-kayit-temiz.wav" download="sentio_temiz_kayit.wav">WAV İndir</a>
             </div>
             <audio id="temizAudio" controls preload="none"></audio>
