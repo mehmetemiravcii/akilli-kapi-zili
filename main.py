@@ -179,86 +179,9 @@ def yeni_soru_icin_temizle(istek_id: str):
     durum_state["son_yanit_metin"] = ""
 
 
-# ==================== BELLEK ICI SES MOTORU (WIENER FILTRESI) ====================
-def wiener_hisirti_temizle(samples: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
-    n_fft, hop = 1024, 256
-    if len(samples) < n_fft * 3:
-        return samples
-    try:
-        win = np.hanning(n_fft).astype(np.float32)
-        pad_left = n_fft // 2
-        pad_right = n_fft + (hop - (len(samples) + pad_left) % hop) % hop
-        padded = np.pad(samples, (pad_left, pad_right), mode="constant")
-        n_frames = 1 + (len(padded) - n_fft) // hop
-
-        frames = np.lib.stride_tricks.as_strided(
-            padded,
-            shape=(n_frames, n_fft),
-            strides=(padded.strides[0] * hop, padded.strides[0]),
-        ).copy()
-
-        spec = np.fft.rfft(frames * win, axis=1)
-        mag = np.abs(spec).astype(np.float32)
-        power = mag * mag
-        freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate))
-
-        band_mask = np.ones_like(freqs, dtype=np.float32)
-        low_idx = freqs < 120.0
-        band_mask[low_idx] = np.clip((freqs[low_idx] - 60.0) / 60.0, 0.0, 1.0) ** 2
-        high_idx = freqs > 3600.0
-        band_mask[high_idx] = np.clip((4600.0 - freqs[high_idx]) / 1000.0, 0.0, 1.0) ** 2
-
-        speech_bins = (freqs >= 200.0) & (freqs <= 3400.0)
-        frame_enerji = np.mean(power[:, speech_bins], axis=1)
-        k = max(4, int(n_frames * 0.22))
-        sessiz_idx = np.argpartition(frame_enerji, k)[:k]
-        noise_psd = np.percentile(power[sessiz_idx], 75, axis=0).astype(np.float32) + 1e-8
-
-        p_smooth = power.copy()
-        if n_frames >= 3:
-            p_smooth[1:-1] = 0.25 * power[:-2] + 0.50 * power[1:-1] + 0.25 * power[2:]
-        p_freq = p_smooth.copy()
-        p_freq[:, 1:-1] = 0.20 * p_smooth[:, :-2] + 0.60 * p_smooth[:, 1:-1] + 0.20 * p_smooth[:, 2:]
-
-        snr_post = p_freq / noise_psd[None, :]
-        snr_prio = np.maximum(snr_post - 1.85, 0.0)
-        gain = np.maximum(snr_prio / (snr_prio + 1.0), 0.04)
-
-        for i in range(1, n_frames):
-            prev_g, curr_g = gain[i - 1], gain[i]
-            alpha = np.where(curr_g > prev_g, 0.68, 0.35).astype(np.float32)
-            gain[i] = alpha * curr_g + (1.0 - alpha) * prev_g
-
-        final_gain = gain * band_mask[None, :]
-
-        temiz_enerji = np.sqrt(np.mean(((mag * final_gain) ** 2)[:, speech_bins], axis=1) + 1e-8)
-        taban_rms = float(np.median(temiz_enerji[sessiz_idx]))
-        tepe_rms = float(np.percentile(temiz_enerji, 95))
-        if tepe_rms > taban_rms * 2.0:
-            esik_alt = taban_rms * 1.4
-            esik_ust = max(esik_alt * 1.8, tepe_rms * 0.12)
-            frame_gate = np.clip((temiz_enerji - esik_alt) / (esik_ust - esik_alt + 1e-6), 0.12, 1.0).astype(np.float32)
-            if n_frames >= 5:
-                frame_gate = np.convolve(frame_gate, np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float32), mode="same").astype(np.float32)
-            final_gain *= frame_gate[:, None]
-
-        temiz_frames = np.fft.irfft(spec * final_gain, n=n_fft, axis=1).astype(np.float32)
-        out = np.zeros(len(padded), dtype=np.float32)
-        wsum = np.zeros(len(padded), dtype=np.float32)
-        for i in range(n_frames):
-            s = i * hop
-            out[s:s + n_fft] += temiz_frames[i] * win
-            wsum[s:s + n_fft] += win * win
-
-        mask = wsum > 1e-6
-        out[mask] /= wsum[mask]
-        return out[pad_left : pad_left + len(samples)]
-    except Exception as e:
-        print(f"[WIENER HATA] {e!r}")
-        return samples
-
-
+# ==================== WHISPER DOSTU TEMIZ SES MOTORU ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
+    """Konusma frekanslarina (100-8000 Hz) dokunmadan sadece dip ugultuyu ve boslugu temizler."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
@@ -268,28 +191,39 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
 
     peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
-    if peak < 140.0 or rms < 20.0:
+    if peak < 120.0 or rms < 15.0:
         return b"", rms
 
-    samples = wiener_hisirti_temizle(samples, sample_rate)
+    # 1. Sadece 80 Hz alti dip ugultuyu/DC kaymasini temizle (unsuz harflere hic dokunmaz)
+    try:
+        spec = np.fft.rfft(samples)
+        freqs = np.fft.rfftfreq(len(samples), d=1.0 / float(sample_rate))
+        hp_mask = np.clip((freqs - 55.0) / 45.0, 0.0, 1.0).astype(np.float32)
+        samples = np.fft.irfft(spec * hp_mask, n=len(samples)).astype(np.float32)
+    except Exception:
+        pass
 
+    # 2. Sadece bas ve sondaki uzun sessizligi kirp (300 ms guvenlik payi ile hece kesmez)
     frame_len = max(160, sample_rate // 50)
     n_blk = len(samples) // frame_len
-    if n_blk >= 4:
+    if n_blk >= 10:
         blk = samples[: n_blk * frame_len].reshape(n_blk, frame_len)
         blk_rms = np.sqrt(np.mean(blk * blk, axis=1))
-        max_blk = float(np.max(blk_rms))
-        if max_blk > 35.0:
-            aktif_blk = np.where(blk_rms > max(40.0, max_blk * 0.08))[0]
-            if len(aktif_blk) >= 3:
-                pad_blk = 10
-                b0 = max(0, int(aktif_blk[0]) - pad_blk) * frame_len
-                b1 = min(len(samples), (int(aktif_blk[-1]) + pad_blk + 1) * frame_len)
+        taban = float(np.percentile(blk_rms, 15))
+        tepe = float(np.percentile(blk_rms, 95))
+        if tepe > taban * 1.4:
+            esik = max(taban * 1.25, tepe * 0.12)
+            aktif = np.where(blk_rms > esik)[0]
+            if len(aktif) >= 4:
+                pad_blk = 15  # 300 ms
+                b0 = max(0, int(aktif[0]) - pad_blk) * frame_len
+                b1 = min(len(samples), (int(aktif[-1]) + pad_blk + 1) * frame_len)
                 samples = samples[b0:b1]
 
+    # 3. Seviyeyi clipping olmadan -2.5 dB civarina dengele (Whisper icin ideal seviye)
     yeni_peak = float(np.max(np.abs(samples)))
-    if yeni_peak > 60.0:
-        kazanc = min(8.0, 24000.0 / yeni_peak)
+    if yeni_peak > 100.0:
+        kazanc = min(3.0, 24000.0 / yeni_peak)
         samples = np.clip(samples * kazanc, -32767.0, 32767.0)
 
     return samples.astype("<i2").tobytes(), rms
@@ -398,9 +332,11 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "", hiz: f
 
 # ==================== GROQ WHISPER + OTOMATIK GROQ LLM ====================
 WHISPER_HAYALETLER = (
-    "altyazı", "izlediğiniz için teşekkür", "abone olmayı unutmayın",
-    "kanalıma abone", "beğenmeyi unutmayın", "müzik", "alkış",
-    "teşekkür ederim.", "merhaba sentio.",
+    "altyazı",
+    "izlediğiniz için teşekkür",
+    "abone olmayı unutmayın",
+    "kanalıma abone",
+    "beğenmeyi unutmayın",
 )
 
 
@@ -426,11 +362,11 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
         body.extend(f"--{boundary}".encode() + crlf)
         body.extend(b'Content-Disposition: form-data; name="file"; filename="soru.wav"' + crlf)
         body.extend(b"Content-Type: audio/wav" + crlf + crlf + wav_bytes + crlf)
+        # Prompt yok: Whisper kendi uydurma kelimelerine kaymasin, sadece duydugunu yazsin
         for k, v in [
             ("model", model_adi),
             ("language", "tr"),
             ("temperature", "0"),
-            ("prompt", "Sentio akıllı ev asistanı. Merhaba. Gaziantep, Hatay, İstanbul hava durumu. Beşiktaş, Galatasaray, Fenerbahçe maç skoru. Saat kaç? Kapıya bak."),
             ("response_format", "json"),
         ]:
             body.extend(f"--{boundary}".encode() + crlf)
@@ -1502,7 +1438,7 @@ async def ana_sayfa():
           </div>
           <div class="audio-item" id="temizKutu">
             <div class="audio-head">
-              <span>2. Filtrelenmiş Kayıt (Whisper'a Giden)</span>
+              <span>2. Whisper'a Giden Kayıt</span>
               <a id="temizIndir" href="/son-kayit-temiz.wav" download="sentio_temiz_kayit.wav">WAV İndir</a>
             </div>
             <audio id="temizAudio" controls preload="none"></audio>
