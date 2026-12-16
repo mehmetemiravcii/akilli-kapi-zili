@@ -136,7 +136,7 @@ durum_state = {
     "hareketler": [],
 }
 
-kamera_state = {"jpeg": b"", "saat": "", "istek": False}
+kamera_state = {"id": 0, "jpeg": b"", "saat": "", "istek": False}
 
 
 def esp_mesgul_bilgi() -> tuple[bool, float]:
@@ -179,7 +179,6 @@ def kendi_sesi_mi(transkript: str) -> bool:
         if len(t_str) >= 10 and t_str in c_str:
             return True
 
-        # Kullanici yeni bir soru kelimesi kullandiysa (kaynakta yoksa) takip sorusudur, eleme
         if any((w in soru_kelimeleri and w not in c_kel) for w in t_kel):
             continue
 
@@ -690,15 +689,15 @@ def hizli_komut_bul(metin: str) -> tuple[str, str] | None:
         return None
     m = metin.lower()
     if any(k in m for k in ("kapıya bak", "kapiya bak", "fotoğraf çek", "fotograf cek", "kim gelmiş", "kim gelmis", "kamerayı aç", "kamerayi ac")):
-        return "FOTO_CEK", "Kapı kamerasından hemen fotoğraf çekiyorum."
+        return "FOTO_CEK", "Kapı kamerasından hemen fotoğraf çekip ekrana yansıtıyorum."
     if any(k in m for k in ("uyku moduna", "uyu ", "uyumaya", "iyi geceler")):
         return "MOD_UYKU", "Uyku moduna geçiyorum, iyi geceler."
-    if any(k in m for k in ("mutlu ol", "gülümse", "gulumse", "karşılama mod", "karsilama mod")):
-        return "MOD_MUTLU", "Karşılama modunu açtım, hoş geldiniz!"
+    if any(k in m for k in ("mutlu ol", "gülümse", "gulumse", "mutlu mod")):
+        return "MOD_MUTLU", "Mutlu moda geçtim, keyfim yerinde!"
     if any(k in m for k in ("normal moda", "uyan", "hazır ol", "hazir ol")):
         return "MOD_NORMAL", "Normal moda döndüm, dinlemeye hazırım."
     if any(k in m for k in ("zili çal", "zili cal", "zil test")):
-        return "ZIL_CAL", "Kapı zilini çalıyorum."
+        return "ZIL_CAL", "İç ünite kapı zilini test ediyorum."
     if any(k in m for k in ("acil durum", "yardım çağır", "yardim cagir")):
         return "ACIL_DURUM", "Acil durum yardım çağrısı başlatıldı!"
     if any(k in m for k in ("alarmı kapat", "alarmi kapat", "uyarıyı kapat", "uyariyi kapat", "uyarıyı sustur", "sıfırla")):
@@ -715,15 +714,15 @@ def komutu_uygula(komut: str):
         durum_guncelle(tur="HAZIR", ifade="UYKU", metin="Uyku modu aktif")
         hareket_ekle("KOMUT", "Komutla UYKU moduna geçildi")
     elif k == "MOD_MUTLU":
-        durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Hoş geldiniz!")
-        hareket_ekle("KOMUT", "Komutla MUTLU / Karşılama moduna geçildi")
+        durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Mutlu mod aktif!")
+        hareket_ekle("KOMUT", "Komutla MUTLU moda geçildi")
     elif k == "MOD_NORMAL":
         durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
         hareket_ekle("KOMUT", "Komutla NORMAL moda dönüldü")
     elif k == "ZIL_CAL":
         durum_state["son_olay_zamani"] = tr_tam_zaman()
-        durum_guncelle(tur="ZIL", ifade="MUTLU", metin=f"Kapıda misafir var! ({tr_saat()})")
-        hareket_ekle("KOMUT", "Komutla kapı zili tetiklendi")
+        durum_guncelle(tur="ZIL", ifade="MUTLU", metin=f"Kapıda biri var! ({tr_saat()})")
+        hareket_ekle("KOMUT", "Komutla kapı zili uyarısı tetiklendi")
     elif k == "ACIL_DURUM":
         durum_state["son_olay_zamani"] = tr_tam_zaman()
         durum_guncelle(tur="ACIL", ifade="ACIL", metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})")
@@ -850,8 +849,8 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
         return tavily_cache["baglam"]
 
     sohbet_talimati = (
-        f"Sen Sentio adında akıllı kapı zili ve ev asistanısın. Bugün {tr_tarih_uzun()}. "
-        "Sorulara doğal, doğru ve net Türkçe cevap ver. "
+        f"Sen Sentio adında ev içi akıllı robot asistan ve kapı zili iç ünitesisin. Bugün {tr_tarih_uzun()}. "
+        "Evdeki kişilerle doğrudan konuşuyorsun; sorulara doğal, doğru ve net Türkçe cevap ver. "
         "En fazla 2 kısa cümle (maksimum 30 kelime) yaz; tekrar yapma, liste veya markdown kullanma. "
         "Skorlarda ilk takımın sayısı ilk takıma, ikinci sayı ikinci takıma aittir. "
         f"Sadece cümle tamamen anlamsızsa '{ANLASILMADI_MESAJI}' yaz."
@@ -1058,6 +1057,7 @@ async def durum_getir():
         "ses_var": durum_state["ses_var"],
         "son_yanit_id": durum_state["son_yanit_id"],
         "aktif_istek_id": durum_state["aktif_istek_id"],
+        "foto_id": kamera_state["id"],
     }
 
 
@@ -1072,7 +1072,6 @@ async def ses_pcm_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
     if x_max_pcm > 0 and len(pcm) > x_max_pcm:
         pcm = pcm[: (x_max_pcm & ~1)]
 
-    # ESP32 bu sesi calmaya baslayacagi icin oynatma suresi + 1.3 sn yankı payi kadar kilitle
     sure_sn = (len(pcm) // 2) / float(TTS_SAMPLE_RATE)
     durum_state["esp_konusma_bitis"] = max(durum_state["esp_konusma_bitis"], time.time() + sure_sn + 1.3)
 
@@ -1193,11 +1192,12 @@ async def kamera_yukle(request: Request):
     veri = await request.body()
     if not veri:
         return {"ok": False, "hata": "Boş görüntü"}
+    kamera_state["id"] += 1
     kamera_state["jpeg"] = veri
     kamera_state["saat"] = tr_tam_zaman()
     kamera_state["istek"] = False
     hareket_ekle("KAMERA", f"Kapı kamerası fotoğraf çekti ({len(veri) // 1024} KB)")
-    return {"ok": True, "boyut": len(veri), "saat": kamera_state["saat"]}
+    return {"ok": True, "id": kamera_state["id"], "boyut": len(veri), "saat": kamera_state["saat"]}
 
 
 @app.get("/son-fotograf")
@@ -1261,7 +1261,7 @@ async def panel_mesaj_gonder(request: Request):
     hiz = hiz_degerini_sinirla(veri.get("hiz", durum_state["tts_hiz"]))
     durum_state["tts_hiz"] = hiz
     pcm = await metni_pcm_yap(metin, max_pcm=VARSAYILAN_MAX_PCM, hiz=hiz)
-    hareket_ekle("DUYURU", f'Sesli duyuru ({hiz:g}x): "{metin}"')
+    hareket_ekle("DUYURU", f'Ev içi duyuru ({hiz:g}x): "{metin}"')
     durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=metin, ses_pcm=pcm)
     return {"ok": True, "ses_bayt": len(pcm), "hiz": hiz}
 
@@ -1288,9 +1288,9 @@ async def panel_sesli_duyuru(
         if len(temiz_pcm) > sinir:
             temiz_pcm = temiz_pcm[:sinir]
         sure = (len(temiz_pcm) // 2) / float(sr)
-        hareket_ekle("DUYURU", f"Canlı mikrofon duyurusu (İnterkom, {sure:.1f} sn)")
-        durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Canli Sesli Duyuru", ses_pcm=temiz_pcm)
-        return {"ok": True, "mod": "direkt", "mesaj": f"Sesin iç ünite hoparlörüne gönderildi ({sure:.1f} sn).", "ses_bayt": len(temiz_pcm)}
+        hareket_ekle("DUYURU", f"Ev içi canlı sesli duyuru (İnterkom, {sure:.1f} sn)")
+        durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Ev Ici Sesli Duyuru", ses_pcm=temiz_pcm)
+        return {"ok": True, "mod": "direkt", "mesaj": f"Sesin evdeki robot hoparlörüne gönderildi ({sure:.1f} sn).", "ses_bayt": len(temiz_pcm)}
 
     wav_veri = pcm_to_wav(temiz_pcm, sr)
     metin, _ = await sesi_metne_cevir(wav_veri, ham_wav=wav_veri, istek_id=istek_id)
@@ -1298,9 +1298,9 @@ async def panel_sesli_duyuru(
         return JSONResponse({"ok": False, "hata": "Konuşma anlaşılamadı, tekrar söyle."}, status_code=400)
 
     pcm = await metni_pcm_yap(metin, max_pcm=VARSAYILAN_MAX_PCM, istek_id=istek_id, hiz=aktif_hiz)
-    hareket_ekle("DUYURU", f'Mikrofon duyurusu ({aktif_hiz:g}x): "{metin}"')
+    hareket_ekle("DUYURU", f'Ev içi mikrofon duyurusu ({aktif_hiz:g}x): "{metin}"')
     durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=metin, ses_pcm=pcm)
-    return {"ok": True, "mod": "tts", "metin": metin, "mesaj": f'Sentio duyurdu: "{metin}"', "ses_bayt": len(pcm)}
+    return {"ok": True, "mod": "tts", "metin": metin, "mesaj": f'Sentio evde duyurdu: "{metin}"', "ses_bayt": len(pcm)}
 
 
 @app.post("/panel-yazili-sor")
@@ -1352,7 +1352,6 @@ async def panel_sesli_sor(
     aktif_hiz = hiz_degerini_sinirla(durum_state["tts_hiz"] if hiz is None else hiz)
     durum_state["tts_hiz"] = aktif_hiz
 
-    # LIVE modda ESP32 halihazirda konusuyorsa bu klibi yankı sayip sessizce atla
     if canli:
         mesgul, _ = esp_mesgul_bilgi()
         if mesgul:
@@ -1371,7 +1370,6 @@ async def panel_sesli_sor(
             return {"ok": True, "sessiz": True, "soru": "", "cevap": "", "audio_b64": "", "esp_tahmini_sn": 0.0}
         return {"ok": True, "sessiz": False, "soru": "", "cevap": ANLASILMADI_MESAJI, "komut": "YOK", "audio_b64": "", "esp_tahmini_sn": 0.0}
 
-    # Kendi sesini geri duyduysa (ESP32 yankisi) cevap uretmeden sessizce yok say
     if canli and kendi_sesi_mi(transkript):
         print(f"[{istek_id}][LIVE-YANKI ELENDI] '{transkript}'")
         return {"ok": True, "sessiz": True, "yanki": True, "soru": "", "cevap": "", "audio_b64": "", "esp_tahmini_sn": 0.0}
@@ -1442,6 +1440,7 @@ async def panel_durum():
         "son_soru": durum_state["son_soru"],
         "son_cevap": durum_state["son_cevap"],
         "son_hata": durum_state["son_hata"],
+        "foto_id": kamera_state["id"],
         "foto_var": len(kamera_state["jpeg"]) > 0,
         "foto_saat": kamera_state["saat"],
         "kayit_var": len(durum_state["son_kayit_ham_wav"]) > 0,
@@ -1576,21 +1575,21 @@ async def ana_sayfa():
           </div>
         </div>
         <div class="cam-box">
-          <div class="cam-empty" id="camEmpty">Zile basıldığında veya fotoğraf istendiğinde görüntü burada görünür.</div>
+          <div class="cam-empty" id="camEmpty">Zile basıldığında veya fotoğraf istendiğinde görüntü hem burada hem iç ünite ekranında görünür.</div>
           <img id="kamImg" src="/son-fotograf"
                onload="this.style.display='block';document.getElementById('camEmpty').style.display='none';"
                onerror="this.style.display='none';document.getElementById('camEmpty').style.display='block';" />
         </div>
       </div>
 
-      <!-- 2. AYRI BOLUM: SESLI DUYURU (YAZILI + MIKROFON) -->
+      <!-- 2. AYRI BOLUM: EV ICI SESLI DUYURU (YAZILI + MIKROFON) -->
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Sesli Duyuru (Yazılı &amp; Mikrofon)</h2>
-            <div class="sub">İç ünite hoparlörüne yazılı veya mikrofonla anlık duyuru gönder</div>
+            <h2>Ev İçi Sesli Duyuru (Yazılı &amp; Mikrofon)</h2>
+            <div class="sub">Evdeki robotun hoparlöründen içeridekilere yazılı veya mikrofonla anlık duyuru gönder</div>
           </div>
-          <button class="sm" type="button" onclick="hizliMesaj('Sentio ses sistemi aktif ve hazır.')">Hoparlör Testi</button>
+          <button class="sm" type="button" onclick="hizliMesaj('Sentio iç ünite ses sistemi aktif ve hazır.')">Hoparlör Testi</button>
         </div>
 
         <div class="speed-bar">
@@ -1608,13 +1607,13 @@ async def ana_sayfa():
         </div>
 
         <div class="input-group">
-          <input id="msgInput" placeholder="Örn: Kargoyu kapının önüne bırakabilirsiniz..." onkeydown="if(event.key==='Enter') mesajGonder()" />
-          <button class="success" id="btnSeslendir" type="button" onclick="mesajGonder()">Seslendir</button>
+          <input id="msgInput" placeholder="Örn: Yoldayım, 10 dakikaya evde olurum..." onkeydown="if(event.key==='Enter') mesajGonder()" />
+          <button class="success" id="btnSeslendir" type="button" onclick="mesajGonder()">Evde Seslendir</button>
         </div>
 
         <div class="voice-panel">
           <div class="btn-row" style="justify-content:space-between;">
-            <button id="btnDuyuruMic" class="primary" type="button" onclick="duyuruMikrofonTetikle()">🎙️ Mikrofonla Duyuru Yap</button>
+            <button id="btnDuyuruMic" class="primary" type="button" onclick="duyuruMikrofonTetikle()">🎙️ Mikrofonla Evde Duyur</button>
             <label style="font-size:12px;color:#cbd5e1;display:flex;align-items:center;gap:6px;cursor:pointer;">
               <input id="duyuruDirektChk" type="checkbox" checked />
               Kendi sesimle çal (İnterkom — kapalıysa Sentio seslendirir)
@@ -1625,9 +1624,10 @@ async def ana_sayfa():
         </div>
 
         <div class="btn-row">
-          <button class="sm" type="button" onclick="hizliMesaj('Hoş geldiniz, hemen kapıyı açıyorum.')">Hoş geldiniz</button>
-          <button class="sm" type="button" onclick="hizliMesaj('Kargoyu kapının önüne bırakabilirsiniz, teşekkürler.')">Kargoyu bırakın</button>
-          <button class="sm" type="button" onclick="hizliMesaj('Şu an müsait değilim, lütfen daha sonra tekrar geliniz.')">Müsait değilim</button>
+          <button class="sm" type="button" onclick="hizliMesaj('Kapıda biri var, müsait olan kapıya bakabilir mi?')">Kapıya bakın</button>
+          <button class="sm" type="button" onclick="hizliMesaj('Yoldayım, birazdan evde olurum.')">Eve geliyorum</button>
+          <button class="sm" type="button" onclick="hizliMesaj('Müsait olduğunda beni telefonla arayabilir misin?')">Beni ara</button>
+          <button class="sm" type="button" onclick="hizliMesaj('Her şey yolunda mı, bir şeye ihtiyacınız var mı?')">İyi misiniz?</button>
         </div>
       </div>
 
@@ -1678,7 +1678,7 @@ async def ana_sayfa():
         <div class="active-msg" id="durumMetin">Sistem durumu yükleniyor...</div>
         <div class="btn-row">
           <button id="btnNormal" class="sm" onclick="modAyarla('HAZIR','NORMAL','Dinlemek için tuşa basılı tutun',false)">Normal Yüz</button>
-          <button id="btnMutlu" class="sm" onclick="modAyarla('HAZIR','MUTLU','Hoş geldiniz!',true)">Misafir Karşılama</button>
+          <button id="btnMutlu" class="sm" onclick="modAyarla('HAZIR','MUTLU','Merhaba, her şey yolunda!',true)">Mutlu Yüz</button>
           <button id="btnUyku" class="sm" onclick="modAyarla('HAZIR','UYKU','Uyku modu aktif',false)">Uyku Modu</button>
           <button id="btnAcil" class="sm danger" onclick="modAyarla('ACIL','ACIL','ACİL DURUM YARDIM ÇAĞRISI!',false)">Acil Durum Ekranı</button>
         </div>
@@ -1738,15 +1738,14 @@ const escHtml=s=>String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replac
 
 // ==================== TARAYICI MIKROFON & YANKI KORUMALI LIVE MOTORU ====================
 let micCtx=null,micStream=null,micSrc=null,micProc=null,micGain=null;
-let aktifKayitTip=null; // 'duyuru' | 'ai' | 'live' | null
+let aktifKayitTip=null;
 let kayitParcalari=[],onTampon=[],kayitBasMs=0;
-let liveDurum="kapali"; // 'kapali' | 'dinliyor' | 'dusunuyor' | 'konusuyor' | 'esp_bekliyor'
+let liveDurum="kapali";
 let espHariciSustur=false;
 let konusmaBasladi=false,esikSayac=0,sonSesMs=0;
 let aktifAudio=null;
 
 function sesCikisDengele(secilen){
-  // Cifte yankiyi onlemek icin canli sohbette ayni anda ikisi aciksa digerini kapatmaya yardimci olur
   const pcChk=document.getElementById('aiTarayiciChk');
   const espChk=document.getElementById('aiEspChk');
   if(aktifKayitTip==='live'){
@@ -1820,7 +1819,7 @@ async function mikrofonKapat(){
   if(micCtx){try{await micCtx.close();}catch(e){}micCtx=null;}
   document.getElementById('vuDuyuru').style.width='0%';
   document.getElementById('vuAi').style.width='0%';
-  const bD=document.getElementById('btnDuyuruMic');bD.textContent='🎙️ Mikrofonla Duyuru Yap';bD.className='primary';
+  const bD=document.getElementById('btnDuyuruMic');bD.textContent='🎙️ Mikrofonla Evde Duyur';bD.className='primary';
   const bA=document.getElementById('btnAiMic');bA.textContent='🎙️ Sesli Sor (Tek Soru)';bA.className='primary';
   const bL=document.getElementById('btnAiLive');bL.textContent='🟢 Canlı Sohbet Başlat (LIVE)';bL.className='success';
 }
@@ -1866,7 +1865,6 @@ async function mikrofonAc(tip){
       const chunk=downsampleTo16k(inp,micCtx.sampleRate);
       if(!konusmaBasladi){
         onTampon.push(chunk);if(onTampon.length>5) onTampon.shift();
-        // Yukseltilmis esik (0.028) + art arda 2 kare: masa tikirtisi/uzak yankiyi eler
         if(rms>0.028){
           esikSayac++;
           if(esikSayac>=2){
@@ -1899,7 +1897,7 @@ async function mikrofonAc(tip){
   micSrc.connect(micProc);micProc.connect(micGain);micGain.connect(micCtx.destination);
 }
 
-// 1) SESLI DUYURU MIKROFONU
+// 1) EV ICI SESLI DUYURU MIKROFONU
 async function duyuruMikrofonTetikle(){
   const durum=document.getElementById('duyuruDurum');
   if(aktifKayitTip==='duyuru'){
@@ -1907,7 +1905,7 @@ async function duyuruMikrofonTetikle(){
     await mikrofonKapat();
     if(pcm.length<3200){durum.textContent='Kayıt çok kısa, tekrar dene.';return;}
     const mod=document.getElementById('duyuruDirektChk').checked?'direkt':'tts';
-    durum.textContent=mod==='direkt'?'Sesin iç üniteye gönderiliyor...':'Konuşman metne çevrilip seslendiriliyor...';
+    durum.textContent=mod==='direkt'?'Sesin evdeki robot hoparlörüne gönderiliyor...':'Konuşman metne çevrilip evde seslendiriliyor...';
     try{
       const r=await fetch(`/panel-sesli-duyuru?mod=${mod}&hiz=${aktifHiz}`,{
         method:'POST',
@@ -2049,7 +2047,6 @@ async function yenile(){
     const d=await (await fetch('/panel-durum')).json();
     if(!hizYuklendi&&d.tts_hiz){hizButonlariniGuncelle(d.tts_hiz);hizYuklendi=true;}
 
-    // Disaridan bir duyuru/olay nedeniyle ESP32 konusuyorsa LIVE mikrofonu da gecici sustur
     if(aktifKayitTip==='live'&&liveDurum==='dinliyor'){
       const onceki=espHariciSustur;
       espHariciSustur=Boolean(d.esp_konusuyor);
@@ -2139,12 +2136,12 @@ async function mesajGonder(){
   const btn=document.getElementById('btnSeslendir');btn.disabled=true;
   try{
     await fetch('/panel-mesaj',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({metin,hiz:aktifHiz})});
-    inp.value='';document.getElementById('duyuruDurum').textContent='Duyuru gönderildi: "'+metin+'"';yenile();
+    inp.value='';document.getElementById('duyuruDurum').textContent='Evde duyuruldu: "'+metin+'"';yenile();
   }finally{btn.disabled=false;}
 }
 async function hizliMesaj(metin){
   await fetch('/panel-mesaj',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({metin,hiz:aktifHiz})});
-  document.getElementById('duyuruDurum').textContent='Duyuru gönderildi: "'+metin+'"';yenile();
+  document.getElementById('duyuruDurum').textContent='Evde duyuruldu: "'+metin+'"';yenile();
 }
 async function aiYaziliSor(){
   const inp=document.getElementById('aiInput'),soru=inp.value.trim();
