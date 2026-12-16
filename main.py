@@ -179,54 +179,20 @@ def yeni_soru_icin_temizle(istek_id: str):
     durum_state["son_yanit_metin"] = ""
 
 
-# ==================== WHISPER DOSTU TEMIZ SES MOTORU ====================
+# ==================== SIFIR FILTRE / SIFIR KIRPMA SES MOTORU ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """Konusma frekanslarina (100-8000 Hz) dokunmadan sadece dip ugultuyu ve boslugu temizler."""
+    """ESP32'den gelen sese hicbir filtre veya kirpma uygulamadan oldugu gibi Whisper'a verir."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
 
     samples = np.frombuffer(pcm_bytes[:n], dtype="<i2").astype(np.float32)
     samples -= float(np.mean(samples))
-
-    peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples * samples)))
-    if peak < 120.0 or rms < 15.0:
+    if rms < 10.0:
         return b"", rms
 
-    # 1. Sadece 80 Hz alti dip ugultuyu/DC kaymasini temizle (unsuz harflere hic dokunmaz)
-    try:
-        spec = np.fft.rfft(samples)
-        freqs = np.fft.rfftfreq(len(samples), d=1.0 / float(sample_rate))
-        hp_mask = np.clip((freqs - 55.0) / 45.0, 0.0, 1.0).astype(np.float32)
-        samples = np.fft.irfft(spec * hp_mask, n=len(samples)).astype(np.float32)
-    except Exception:
-        pass
-
-    # 2. Sadece bas ve sondaki uzun sessizligi kirp (300 ms guvenlik payi ile hece kesmez)
-    frame_len = max(160, sample_rate // 50)
-    n_blk = len(samples) // frame_len
-    if n_blk >= 10:
-        blk = samples[: n_blk * frame_len].reshape(n_blk, frame_len)
-        blk_rms = np.sqrt(np.mean(blk * blk, axis=1))
-        taban = float(np.percentile(blk_rms, 15))
-        tepe = float(np.percentile(blk_rms, 95))
-        if tepe > taban * 1.4:
-            esik = max(taban * 1.25, tepe * 0.12)
-            aktif = np.where(blk_rms > esik)[0]
-            if len(aktif) >= 4:
-                pad_blk = 15  # 300 ms
-                b0 = max(0, int(aktif[0]) - pad_blk) * frame_len
-                b1 = min(len(samples), (int(aktif[-1]) + pad_blk + 1) * frame_len)
-                samples = samples[b0:b1]
-
-    # 3. Seviyeyi clipping olmadan -2.5 dB civarina dengele (Whisper icin ideal seviye)
-    yeni_peak = float(np.max(np.abs(samples)))
-    if yeni_peak > 100.0:
-        kazanc = min(3.0, 24000.0 / yeni_peak)
-        samples = np.clip(samples * kazanc, -32767.0, 32767.0)
-
-    return samples.astype("<i2").tobytes(), rms
+    return np.clip(samples, -32767.0, 32767.0).astype("<i2").tobytes(), rms
 
 
 def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -362,7 +328,6 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool]
         body.extend(f"--{boundary}".encode() + crlf)
         body.extend(b'Content-Disposition: form-data; name="file"; filename="soru.wav"' + crlf)
         body.extend(b"Content-Type: audio/wav" + crlf + crlf + wav_bytes + crlf)
-        # Prompt yok: Whisper kendi uydurma kelimelerine kaymasin, sadece duydugunu yazsin
         for k, v in [
             ("model", model_adi),
             ("language", "tr"),
@@ -1019,7 +984,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
     ham_sure = (len(ham_duzgun) // 2) / float(sr)
 
     temiz_pcm, rms = await asyncio.to_thread(pcm_on_isle, ham_duzgun, sr)
-    print(f"[{istek_id}][AUDIO-DSP] temiz_bayt={len(temiz_pcm)} rms={rms:.1f}")
+    print(f"[{istek_id}][AUDIO-RAW] bayt={len(temiz_pcm)} rms={rms:.1f}")
 
     durum_state["son_kayit_ham_wav"] = ham_wav
     durum_state["son_kayit_saat"] = tr_tam_zaman()
@@ -1438,7 +1403,7 @@ async def ana_sayfa():
           </div>
           <div class="audio-item" id="temizKutu">
             <div class="audio-head">
-              <span>2. Whisper'a Giden Kayıt</span>
+              <span>2. Whisper'a Giden Kayıt (Sıfır Filtre)</span>
               <a id="temizIndir" href="/son-kayit-temiz.wav" download="sentio_temiz_kayit.wav">WAV İndir</a>
             </div>
             <audio id="temizAudio" controls preload="none"></audio>
