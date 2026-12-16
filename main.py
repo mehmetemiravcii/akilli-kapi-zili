@@ -107,7 +107,7 @@ def hiz_to_edge_rate(hiz: float) -> str:
     return f"{int(round((hiz_degerini_sinirla(hiz) - 1.0) * 100)):+d}%"
 
 
-# ==================== SISTEM DURUMU VE HAFIZA ====================
+# ==================== SISTEM DURUMU, HAFIZA VE ESP32 YANKI KILIDI ====================
 durum_state = {
     "id": 1,
     "tur": "HAZIR",
@@ -119,6 +119,10 @@ durum_state = {
     "son_olay_zamani": "",
     "son_soru": "",
     "son_cevap": "",
+    "son_cevap_zamani": 0.0,
+    "son_esp_metin": "",
+    "esp_ses_kuyruk_zamani": 0.0,
+    "esp_konusma_bitis": 0.0,
     "son_hata": "",
     "son_yanit_id": 0,
     "son_yanit_pcm": b"",
@@ -133,6 +137,60 @@ durum_state = {
 }
 
 kamera_state = {"jpeg": b"", "saat": "", "istek": False}
+
+
+def esp_mesgul_bilgi() -> tuple[bool, float]:
+    """ESP32 ses cekmeyi bekliyorsa veya su an hoparlorden konusuyorsa True doner."""
+    simdi = time.time()
+    if simdi < durum_state["esp_konusma_bitis"]:
+        return True, round(durum_state["esp_konusma_bitis"] - simdi, 1)
+    kuyruk_t = durum_state["esp_ses_kuyruk_zamani"]
+    if durum_state["ses_var"] and kuyruk_t > 0.0 and (simdi - kuyruk_t) < 6.5:
+        tahmini = (len(durum_state["bekleyen_pcm"]) // 2) / float(TTS_SAMPLE_RATE)
+        return True, round(max(1.0, tahmini + 1.5), 1)
+    return False, 0.0
+
+
+def _kelimeleri_al(metin: str) -> list[str]:
+    temiz = re.sub(r"[^a-zçğıöşü0-9\s]", " ", (metin or "").lower())
+    return [w for w in temiz.split() if len(w) >= 2]
+
+
+def kendi_sesi_mi(transkript: str) -> bool:
+    """LIVE modda ESP32 hoparlorunden PC mikrofonuna sizan kendi cevabini eler."""
+    if not transkript:
+        return False
+    simdi = time.time()
+    son_t = durum_state.get("son_cevap_zamani", 0.0)
+    if (simdi - son_t) > 18.0 and simdi > (durum_state.get("esp_konusma_bitis", 0.0) + 4.0):
+        return False
+
+    t_kel = _kelimeleri_al(transkript)
+    if not t_kel:
+        return False
+    t_str = " ".join(t_kel)
+    soru_kelimeleri = {"ne", "kaç", "kim", "nerede", "nasıl", "neden", "hangi", "peki", "mi", "mı", "mu", "mü"}
+
+    for kaynak in (durum_state.get("son_cevap", ""), durum_state.get("son_esp_metin", "")):
+        c_kel = _kelimeleri_al(kaynak)
+        if not c_kel:
+            continue
+        c_str = " ".join(c_kel)
+        if len(t_str) >= 10 and t_str in c_str:
+            return True
+
+        # Kullanici yeni bir soru kelimesi kullandiysa (kaynakta yoksa) takip sorusudur, eleme
+        if any((w in soru_kelimeleri and w not in c_kel) for w in t_kel):
+            continue
+
+        eslesen = 0
+        for w in t_kel:
+            if w in c_kel or (len(w) >= 4 and any(cw.startswith(w[:4]) or w.startswith(cw[:4]) for cw in c_kel if len(cw) >= 4)):
+                eslesen += 1
+        if (eslesen / float(len(t_kel))) >= 0.65:
+            return True
+
+    return False
 
 
 def hafiza_getir() -> list[dict]:
@@ -167,15 +225,21 @@ def durum_guncelle(tur: str | None = None, ifade: str | None = None, metin: str 
     if ses_pcm is not None and len(ses_pcm) > 0:
         durum_state["bekleyen_pcm"] = ses_pcm
         durum_state["ses_var"] = True
+        durum_state["esp_ses_kuyruk_zamani"] = time.time()
+        if metin:
+            durum_state["son_esp_metin"] = metin
+            durum_state["son_cevap_zamani"] = time.time()
     else:
         durum_state["bekleyen_pcm"] = b""
         durum_state["ses_var"] = False
+        durum_state["esp_ses_kuyruk_zamani"] = 0.0
 
 
 def yeni_soru_icin_temizle(istek_id: str):
     durum_state["aktif_istek_id"] = istek_id
     durum_state["bekleyen_pcm"] = b""
     durum_state["ses_var"] = False
+    durum_state["esp_ses_kuyruk_zamani"] = 0.0
     durum_state["son_yanit_pcm"] = b""
     durum_state["son_yanit_metin"] = ""
 
@@ -1002,10 +1066,16 @@ async def ses_pcm_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM)):
     pcm = durum_state["bekleyen_pcm"]
     durum_state["bekleyen_pcm"] = b""
     durum_state["ses_var"] = False
+    durum_state["esp_ses_kuyruk_zamani"] = 0.0
     if not pcm:
         return Response(status_code=204)
     if x_max_pcm > 0 and len(pcm) > x_max_pcm:
         pcm = pcm[: (x_max_pcm & ~1)]
+
+    # ESP32 bu sesi calmaya baslayacagi icin oynatma suresi + 1.3 sn yankı payi kadar kilitle
+    sure_sn = (len(pcm) // 2) / float(TTS_SAMPLE_RATE)
+    durum_state["esp_konusma_bitis"] = max(durum_state["esp_konusma_bitis"], time.time() + sure_sn + 1.3)
+
     return Response(content=pcm, media_type="application/octet-stream", headers={"x-sample-rate": str(TTS_SAMPLE_RATE), "X-Reply-Text": header_metin_kodla(durum_state["metin"]), "Content-Length": str(len(pcm))})
 
 
@@ -1016,6 +1086,10 @@ async def son_yanit_ses_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM
         return Response(status_code=204)
     if x_max_pcm > 0 and len(pcm) > x_max_pcm:
         pcm = pcm[: (x_max_pcm & ~1)]
+
+    sure_sn = (len(pcm) // 2) / float(TTS_SAMPLE_RATE)
+    durum_state["esp_konusma_bitis"] = max(durum_state["esp_konusma_bitis"], time.time() + sure_sn + 1.3)
+
     return Response(content=pcm, media_type="application/octet-stream", headers={"x-sample-rate": str(TTS_SAMPLE_RATE), "X-Reply-Text": header_metin_kodla(durum_state["son_yanit_metin"]), "Content-Length": str(len(pcm))})
 
 
@@ -1089,6 +1163,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
         if soru:
             durum_state["son_soru"] = soru
             durum_state["son_cevap"] = cevap
+            durum_state["son_cevap_zamani"] = time.time()
             hareket_ekle("SORU", f"[{istek_id}] {soru}")
         if komut and komut != "YOK":
             komutu_uygula(komut)
@@ -1102,6 +1177,8 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
             durum_state["son_yanit_id"] += 1
             durum_state["son_yanit_pcm"] = yanit_pcm
             durum_state["son_yanit_metin"] = cevap
+            sure_sn = (len(yanit_pcm) // 2) / float(TTS_SAMPLE_RATE)
+            durum_state["esp_konusma_bitis"] = max(durum_state["esp_konusma_bitis"], time.time() + sure_sn + 1.3)
         print(f"[{istek_id}][/sesli-sor] yanit_id={durum_state['son_yanit_id']} pcm={len(yanit_pcm)} sure={time.perf_counter() - t_bas:.1f}s")
         return Response(
             content=yanit_pcm,
@@ -1245,13 +1322,14 @@ async def panel_yazili_sor(request: Request):
 
     durum_state["son_soru"] = soru_sonuc or soru
     durum_state["son_cevap"] = cevap
+    durum_state["son_cevap_zamani"] = time.time()
     hareket_ekle("SORU", f"[{istek_id}][YAZILI] {soru}")
 
     if komut and komut != "YOK":
         komutu_uygula(komut)
         hareket_ekle("AI", f"[{istek_id}][{komut}] {cevap}")
         if seslendir and pcm:
-            durum_guncelle(ses_pcm=pcm)
+            durum_guncelle(metin=cevap, ses_pcm=pcm)
     else:
         hareket_ekle("AI", f"[{istek_id}] {cevap}")
         durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=cevap, ses_pcm=(pcm if seslendir else None))
@@ -1274,18 +1352,29 @@ async def panel_sesli_sor(
     aktif_hiz = hiz_degerini_sinirla(durum_state["tts_hiz"] if hiz is None else hiz)
     durum_state["tts_hiz"] = aktif_hiz
 
+    # LIVE modda ESP32 halihazirda konusuyorsa bu klibi yankı sayip sessizce atla
+    if canli:
+        mesgul, _ = esp_mesgul_bilgi()
+        if mesgul:
+            return {"ok": True, "sessiz": True, "yanki": True, "soru": "", "cevap": "", "audio_b64": "", "esp_tahmini_sn": 0.0}
+
     temiz_pcm, rms = await asyncio.to_thread(tarayici_pcm_hazirla, ham_pcm)
     if not temiz_pcm:
         if canli:
-            return {"ok": True, "sessiz": True, "soru": "", "cevap": "", "audio_b64": ""}
+            return {"ok": True, "sessiz": True, "soru": "", "cevap": "", "audio_b64": "", "esp_tahmini_sn": 0.0}
         return JSONResponse({"ok": False, "hata": "Mikrofon sesi duyulamadı, tekrar dene."}, status_code=400)
 
     wav_veri = pcm_to_wav(temiz_pcm, sr)
     transkript, stt_ok = await sesi_metne_cevir(wav_veri, ham_wav=wav_veri, istek_id=istek_id)
     if not transkript:
         if canli:
-            return {"ok": True, "sessiz": True, "soru": "", "cevap": "", "audio_b64": ""}
-        return {"ok": True, "sessiz": False, "soru": "", "cevap": ANLASILMADI_MESAJI, "komut": "YOK", "audio_b64": ""}
+            return {"ok": True, "sessiz": True, "soru": "", "cevap": "", "audio_b64": "", "esp_tahmini_sn": 0.0}
+        return {"ok": True, "sessiz": False, "soru": "", "cevap": ANLASILMADI_MESAJI, "komut": "YOK", "audio_b64": "", "esp_tahmini_sn": 0.0}
+
+    # Kendi sesini geri duyduysa (ESP32 yankisi) cevap uretmeden sessizce yok say
+    if canli and kendi_sesi_mi(transkript):
+        print(f"[{istek_id}][LIVE-YANKI ELENDI] '{transkript}'")
+        return {"ok": True, "sessiz": True, "yanki": True, "soru": "", "cevap": "", "audio_b64": "", "esp_tahmini_sn": 0.0}
 
     yeni_soru_icin_temizle(istek_id)
     soru_out, cevap, komut = await ai_yanit_uret(transkript, wav_bytes=wav_veri, istek_id=istek_id)
@@ -1295,18 +1384,20 @@ async def panel_sesli_sor(
     etiket = "LIVE" if canli else "WEB-MIC"
     durum_state["son_soru"] = soru_out or transkript
     durum_state["son_cevap"] = cevap
+    durum_state["son_cevap_zamani"] = time.time()
     hareket_ekle("SORU", f"[{istek_id}][{etiket}] {durum_state['son_soru']}")
 
     if komut and komut != "YOK":
         komutu_uygula(komut)
         hareket_ekle("AI", f"[{istek_id}][{komut}] {cevap}")
         if esp_seslendir and pcm:
-            durum_guncelle(ses_pcm=pcm)
+            durum_guncelle(metin=cevap, ses_pcm=pcm)
     else:
         hareket_ekle("AI", f"[{istek_id}] {cevap}")
         if esp_seslendir and pcm:
             durum_guncelle(tur="HAZIR", ifade="MUTLU", metin=cevap, ses_pcm=pcm)
 
+    esp_tahmini_sn = round((len(pcm) // 2) / float(TTS_SAMPLE_RATE), 1) if (esp_seslendir and pcm) else 0.0
     audio_b64 = base64.b64encode(pcm_to_wav(pcm, TTS_SAMPLE_RATE)).decode("ascii") if pcm else ""
     return {
         "ok": True,
@@ -1317,6 +1408,7 @@ async def panel_sesli_sor(
         "komut": komut,
         "hiz": aktif_hiz,
         "audio_b64": audio_b64,
+        "esp_tahmini_sn": esp_tahmini_sn,
     }
 
 
@@ -1324,8 +1416,11 @@ async def panel_sesli_sor(
 async def panel_hareket_temizle():
     durum_state["hareketler"].clear()
     durum_state["sohbet_gecmisi"].clear()
-    for k in ("son_soru", "son_cevap", "son_hata", "son_kayit_saat", "son_kayit_bilgi"):
+    for k in ("son_soru", "son_cevap", "son_esp_metin", "son_hata", "son_kayit_saat", "son_kayit_bilgi"):
         durum_state[k] = ""
+    durum_state["son_cevap_zamani"] = 0.0
+    durum_state["esp_ses_kuyruk_zamani"] = 0.0
+    durum_state["esp_konusma_bitis"] = 0.0
     durum_state["son_kayit_ham_wav"] = b""
     durum_state["son_kayit_temiz_wav"] = b""
     return {"ok": True}
@@ -1333,6 +1428,7 @@ async def panel_hareket_temizle():
 
 @app.get("/panel-durum")
 async def panel_durum():
+    esp_mesgul, esp_kalan = esp_mesgul_bilgi()
     return {
         "saat": tr_tam_zaman(),
         "tur": durum_state["tur"],
@@ -1340,6 +1436,8 @@ async def panel_durum():
         "metin": durum_state["metin"],
         "tts_hiz": durum_state["tts_hiz"],
         "hafiza_tur": len(hafiza_getir()),
+        "esp_konusuyor": esp_mesgul,
+        "esp_kalan_sn": esp_kalan,
         "olay_saat": durum_state["son_olay_zamani"],
         "son_soru": durum_state["son_soru"],
         "son_cevap": durum_state["son_cevap"],
@@ -1538,7 +1636,7 @@ async def ana_sayfa():
         <div class="card-head">
           <div>
             <h2>Sentio AI Asistan (Yazılı / Sesli / Canlı LIVE)</h2>
-            <div class="sub">Tarayıcı mikrofonuyla soru sor veya Sentio ile canlı sesli sohbet et</div>
+            <div class="sub">ESP32 yankı korumalı canlı sohbet ve tek tuşla sesli soru</div>
           </div>
           <div class="btn-row">
             <span class="sub" id="hafizaBilgi">Hafıza: 0 tur</span>
@@ -1552,11 +1650,11 @@ async def ana_sayfa():
             <button id="btnAiLive" class="success" type="button" onclick="liveSohbetTetikle()">🟢 Canlı Sohbet Başlat (LIVE)</button>
           </div>
           <div class="check-row" style="margin-bottom:4px;">
-            <label><input id="aiTarayiciChk" type="checkbox" checked /> Cevabı buradan (PC/Tel) çal</label>
-            <label><input id="aiEspChk" type="checkbox" checked /> İç üniteden (ESP32) de seslendir</label>
+            <label><input id="aiTarayiciChk" type="checkbox" checked onchange="sesCikisDengele('pc')" /> Cevabı buradan (PC/Tel) çal</label>
+            <label><input id="aiEspChk" type="checkbox" onchange="sesCikisDengele('esp')" /> İç üniteden (ESP32) seslendir</label>
           </div>
           <div class="vu-wrap"><div id="vuAi" class="vu-bar"></div></div>
-          <div id="aiDurum" class="status-line">Hazır — konuşmak için Sesli Sor veya Canlı Sohbet'e tıkla.</div>
+          <div id="aiDurum" class="status-line">Hazır — ESP32 yankı kilidi aktif.</div>
         </div>
 
         <div class="input-group">
@@ -1638,13 +1736,24 @@ async def ana_sayfa():
 let sonFotoSaat="",sonKayitSaat="",aktifHiz=1.0,hizYuklendi=false,yenileniyor=false;
 const escHtml=s=>String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 
-// ==================== TARAYICI MIKROFON & LIVE VAD MOTORU ====================
+// ==================== TARAYICI MIKROFON & YANKI KORUMALI LIVE MOTORU ====================
 let micCtx=null,micStream=null,micSrc=null,micProc=null,micGain=null;
 let aktifKayitTip=null; // 'duyuru' | 'ai' | 'live' | null
 let kayitParcalari=[],onTampon=[],kayitBasMs=0;
-let liveDurum="kapali"; // 'kapali' | 'dinliyor' | 'dusunuyor' | 'konusuyor'
-let konusmaBasladi=false,sonSesMs=0;
+let liveDurum="kapali"; // 'kapali' | 'dinliyor' | 'dusunuyor' | 'konusuyor' | 'esp_bekliyor'
+let espHariciSustur=false;
+let konusmaBasladi=false,esikSayac=0,sonSesMs=0;
 let aktifAudio=null;
+
+function sesCikisDengele(secilen){
+  // Cifte yankiyi onlemek icin canli sohbette ayni anda ikisi aciksa digerini kapatmaya yardimci olur
+  const pcChk=document.getElementById('aiTarayiciChk');
+  const espChk=document.getElementById('aiEspChk');
+  if(aktifKayitTip==='live'){
+    if(secilen==='esp'&&espChk.checked) pcChk.checked=false;
+    if(secilen==='pc'&&pcChk.checked) espChk.checked=false;
+  }
+}
 
 function downsampleTo16k(floatBuf,inRate){
   if(inRate===16000){
@@ -1685,8 +1794,24 @@ function wavBase64Cal(b64){
   });
 }
 
+async function espBitmesiniBekle(tahminiSn){
+  const t0=Date.now();
+  const maxBekleMs=Math.min(26000,Math.max(8500,Math.round(((tahminiSn||3)+7.0)*1000)));
+  await new Promise(r=>setTimeout(r,650));
+  while(aktifKayitTip==='live'&&(Date.now()-t0)<maxBekleMs){
+    try{
+      const st=await (await fetch('/panel-durum')).json();
+      if(!st.esp_konusuyor) break;
+      const kalan=st.esp_kalan_sn?(' (~'+st.esp_kalan_sn+' sn)'):'';
+      document.getElementById('aiDurum').textContent='🔇 LIVE: İç ünite (ESP32) konuşuyor, mikrofon susturuldu'+kalan+'...';
+    }catch(e){break;}
+    await new Promise(r=>setTimeout(r,450));
+  }
+  if(aktifKayitTip==='live') await new Promise(r=>setTimeout(r,500));
+}
+
 async function mikrofonKapat(){
-  aktifKayitTip=null;liveDurum="kapali";konusmaBasladi=false;
+  aktifKayitTip=null;liveDurum="kapali";espHariciSustur=false;konusmaBasladi=false;esikSayac=0;
   kayitParcalari=[];onTampon=[];
   if(micProc){try{micProc.disconnect();}catch(e){}micProc=null;}
   if(micSrc){try{micSrc.disconnect();}catch(e){}micSrc=null;}
@@ -1714,7 +1839,7 @@ async function mikrofonAc(tip){
 
   aktifKayitTip=tip;
   kayitParcalari=[];onTampon=[];kayitBasMs=Date.now();
-  konusmaBasladi=false;sonSesMs=Date.now();
+  konusmaBasladi=false;esikSayac=0;sonSesMs=Date.now();
 
   micProc.onaudioprocess=e=>{
     if(!aktifKayitTip) return;
@@ -1732,28 +1857,36 @@ async function mikrofonAc(tip){
       kayitParcalari.push(downsampleTo16k(inp,micCtx.sampleRate));
       if(Date.now()-kayitBasMs>=15000) aiMikrofonTetikle();
     }else if(aktifKayitTip==='live'){
-      if(liveDurum!=='dinliyor'){document.getElementById('vuAi').style.width='0%';return;}
+      if(liveDurum!=='dinliyor'||espHariciSustur){
+        document.getElementById('vuAi').style.width='0%';
+        kayitParcalari=[];onTampon=[];konusmaBasladi=false;esikSayac=0;
+        return;
+      }
       document.getElementById('vuAi').style.width=pct;
       const chunk=downsampleTo16k(inp,micCtx.sampleRate);
       if(!konusmaBasladi){
         onTampon.push(chunk);if(onTampon.length>5) onTampon.shift();
-        if(rms>0.018){
-          konusmaBasladi=true;
-          kayitBasMs=Date.now();
-          sonSesMs=Date.now();
-          kayitParcalari=onTampon.slice();
-          onTampon=[];
-          document.getElementById('aiDurum').textContent='🟢 LIVE: Konuşma algılandı, dinliyorum...';
+        // Yukseltilmis esik (0.028) + art arda 2 kare: masa tikirtisi/uzak yankiyi eler
+        if(rms>0.028){
+          esikSayac++;
+          if(esikSayac>=2){
+            konusmaBasladi=true;esikSayac=0;
+            kayitBasMs=Date.now();sonSesMs=Date.now();
+            kayitParcalari=onTampon.slice();onTampon=[];
+            document.getElementById('aiDurum').textContent='🟢 LIVE: Konuşma algılandı, dinliyorum...';
+          }
+        }else{
+          esikSayac=0;
         }
       }else{
         kayitParcalari.push(chunk);
-        if(rms>0.015) sonSesMs=Date.now();
+        if(rms>0.020) sonSesMs=Date.now();
         const sessizMs=Date.now()-sonSesMs;
         const toplamMs=Date.now()-kayitBasMs;
         if(sessizMs>1150||toplamMs>13000){
           const gonderilecek=birlestirInt16(kayitParcalari);
-          kayitParcalari=[];konusmaBasladi=false;
-          if(gonderilecek.length>=7000){
+          kayitParcalari=[];konusmaBasladi=false;esikSayac=0;
+          if(gonderilecek.length>=7500){
             liveTurGonder(gonderilecek);
           }else{
             document.getElementById('aiDurum').textContent='🟢 LIVE: Dinliyorum... Konuşabilirsin.';
@@ -1830,7 +1963,7 @@ async function aiMikrofonTetikle(){
   }catch(e){durum.textContent='Mikrofon açılamadı: '+e.message;}
 }
 
-// 3) CANLI SOHBET (LIVE MODE)
+// 3) CANLI SOHBET (LIVE MODE + ESP32 YANKI KILIDI)
 async function liveSohbetTetikle(){
   const durum=document.getElementById('aiDurum');
   if(aktifKayitTip==='live'){
@@ -1844,7 +1977,10 @@ async function liveSohbetTetikle(){
     liveDurum='dinliyor';
     const b=document.getElementById('btnAiLive');
     b.textContent='⏹️ Canlı Sohbeti Durdur';b.className='live-on';
-    durum.textContent='🟢 LIVE AKTİF: Dinliyorum... Normal sesle konuş, sustuğunda Sentio cevaplayacak.';
+    const espAcik=document.getElementById('aiEspChk').checked;
+    durum.textContent=espAcik
+      ? '🟢 LIVE AKTİF (ESP32 Çıkışı): Konuş, ESP32 konuşurken mikrofon otomatik susacak.'
+      : '🟢 LIVE AKTİF (PC/Tel Çıkışı): Dinliyorum... Normal sesle konuşabilirsin.';
   }catch(e){durum.textContent='Canlı sohbet için mikrofon açılamadı: '+e.message;}
 }
 
@@ -1853,10 +1989,10 @@ async function liveTurGonder(pcm){
   liveDurum='dusunuyor';
   const durum=document.getElementById('aiDurum');
   durum.textContent='🟣 LIVE: Sentio düşünüyor...';
-  const esp=document.getElementById('aiEspChk').checked?'true':'false';
+  const espAcik=document.getElementById('aiEspChk').checked;
   const tarayici=document.getElementById('aiTarayiciChk').checked;
   try{
-    const r=await fetch(`/panel-sesli-sor?esp_seslendir=${esp}&canli=true&hiz=${aktifHiz}`,{
+    const r=await fetch(`/panel-sesli-sor?esp_seslendir=${espAcik?'true':'false'}&canli=true&hiz=${aktifHiz}`,{
       method:'POST',
       headers:{'Content-Type':'application/octet-stream','x-sample-rate':'16000'},
       body:pcm.buffer
@@ -1871,12 +2007,17 @@ async function liveTurGonder(pcm){
         await wavBase64Cal(d.audio_b64);
         await new Promise(res=>setTimeout(res,350));
       }
+      if(espAcik&&aktifKayitTip==='live'){
+        liveDurum='esp_bekliyor';
+        durum.textContent='🔇 LIVE: İç ünite (ESP32) konuşuyor, mikrofon susturuldu...';
+        await espBitmesiniBekle(d.esp_tahmini_sn||3);
+      }
     }
   }catch(e){
     if(aktifKayitTip==='live') durum.textContent='⚠️ LIVE bağlantı gecikti, tekrar dinliyorum...';
   }
   if(aktifKayitTip==='live'){
-    kayitParcalari=[];onTampon=[];konusmaBasladi=false;
+    kayitParcalari=[];onTampon=[];konusmaBasladi=false;esikSayac=0;
     liveDurum='dinliyor';
     durum.textContent='🟢 LIVE: Dinliyorum... Konuşabilirsin.';
   }
@@ -1907,6 +2048,17 @@ async function yenile(){
   try{
     const d=await (await fetch('/panel-durum')).json();
     if(!hizYuklendi&&d.tts_hiz){hizButonlariniGuncelle(d.tts_hiz);hizYuklendi=true;}
+
+    // Disaridan bir duyuru/olay nedeniyle ESP32 konusuyorsa LIVE mikrofonu da gecici sustur
+    if(aktifKayitTip==='live'&&liveDurum==='dinliyor'){
+      const onceki=espHariciSustur;
+      espHariciSustur=Boolean(d.esp_konusuyor);
+      if(espHariciSustur&&!onceki){
+        document.getElementById('aiDurum').textContent='🔇 LIVE: İç ünite konuşuyor, mikrofon geçici susturuldu...';
+      }else if(!espHariciSustur&&onceki){
+        document.getElementById('aiDurum').textContent='🟢 LIVE: Dinliyorum... Konuşabilirsin.';
+      }
+    }
 
     const badge=document.getElementById('durumBadge');
     badge.textContent=d.tur+' ('+d.ifade+')';badge.className='pill '+d.tur;
