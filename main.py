@@ -56,6 +56,7 @@ TTS_SAMPLE_RATE = 16000
 VARSAYILAN_MAX_PCM = 960000
 KARAKTER_PER_SANIYE = 20
 MAX_AI_KARAKTER = 260
+IDLE_METIN = "Konuşmak için BOOT tuşuna basılı tutun"
 ANLASILMADI_MESAJI = "Seni tam anlayamadım, tekrar sorar mısın?"
 SUNUCU_GECIKTI_MESAJI = "Yapay zeka sunucusu şu an gecikti, biraz sonra tekrar sorar mısın?"
 
@@ -112,11 +113,13 @@ durum_state = {
     "id": 1,
     "tur": "HAZIR",
     "ifade": "NORMAL",
-    "metin": "Dinlemek için tuşa basılı tutun",
+    "metin": IDLE_METIN,
     "ses_var": False,
     "bekleyen_pcm": b"",
     "tts_hiz": 1.0,
     "son_olay_zamani": "",
+    "son_zil_ts": 0.0,
+    "son_acil_ts": 0.0,
     "son_soru": "",
     "son_cevap": "",
     "son_cevap_zamani": 0.0,
@@ -136,11 +139,17 @@ durum_state = {
     "hareketler": [],
 }
 
-kamera_state = {"id": 0, "jpeg": b"", "saat": "", "istek": False}
+kamera_state = {
+    "id": 0,
+    "jpeg": b"",
+    "saat": "",
+    "istek": False,
+    "son_yukleme_ts": 0.0,
+    "son_istek_ts": 0.0,
+}
 
 
 def esp_mesgul_bilgi() -> tuple[bool, float]:
-    """ESP32 ses cekmeyi bekliyorsa veya su an hoparlorden konusuyorsa True doner."""
     simdi = time.time()
     if simdi < durum_state["esp_konusma_bitis"]:
         return True, round(durum_state["esp_konusma_bitis"] - simdi, 1)
@@ -157,7 +166,6 @@ def _kelimeleri_al(metin: str) -> list[str]:
 
 
 def kendi_sesi_mi(transkript: str) -> bool:
-    """LIVE modda ESP32 hoparlorunden PC mikrofonuna sizan kendi cevabini eler."""
     if not transkript:
         return False
     simdi = time.time()
@@ -245,7 +253,6 @@ def yeni_soru_icin_temizle(istek_id: str):
 
 # ==================== SES ISLEME (ESP32 HAM + TARAYICI MIKROFON) ====================
 def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, float]:
-    """ESP32 icin sifir yukseltme / ham gecis: sadece DC kaymasini alir."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
@@ -258,7 +265,6 @@ def pcm_on_isle(pcm_bytes: bytes, sample_rate: int = 16000) -> tuple[bytes, floa
 
 
 def tarayici_pcm_hazirla(pcm_bytes: bytes) -> tuple[bytes, float]:
-    """PC/Telefon mikrofonundan gelen 16kHz PCM sesi DC temizleyip dengeli seviyeye ceker."""
     n = len(pcm_bytes) & ~1
     if n < 1600:
         return b"", 0.0
@@ -695,7 +701,7 @@ def hizli_komut_bul(metin: str) -> tuple[str, str] | None:
     if any(k in m for k in ("mutlu ol", "gülümse", "gulumse", "mutlu mod")):
         return "MOD_MUTLU", "Mutlu moda geçtim, keyfim yerinde!"
     if any(k in m for k in ("normal moda", "uyan", "hazır ol", "hazir ol")):
-        return "MOD_NORMAL", "Normal moda döndüm, dinlemeye hazırım."
+        return "MOD_NORMAL", "Normal moda döndüm, konuşmak için hazırım."
     if any(k in m for k in ("zili çal", "zili cal", "zil test")):
         return "ZIL_CAL", "İç ünite kapı zilini test ediyorum."
     if any(k in m for k in ("acil durum", "yardım çağır", "yardim cagir")):
@@ -709,6 +715,7 @@ def komutu_uygula(komut: str):
     k = (komut or "YOK").strip().upper()
     if k == "FOTO_CEK":
         kamera_state["istek"] = True
+        kamera_state["son_istek_ts"] = time.time()
         hareket_ekle("KOMUT", "Komutla kapı kamerasından fotoğraf istendi")
     elif k == "MOD_UYKU":
         durum_guncelle(tur="HAZIR", ifade="UYKU", metin="Uyku modu aktif")
@@ -717,7 +724,7 @@ def komutu_uygula(komut: str):
         durum_guncelle(tur="HAZIR", ifade="MUTLU", metin="Mutlu mod aktif!")
         hareket_ekle("KOMUT", "Komutla MUTLU moda geçildi")
     elif k == "MOD_NORMAL":
-        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
+        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin=IDLE_METIN)
         hareket_ekle("KOMUT", "Komutla NORMAL moda dönüldü")
     elif k == "ZIL_CAL":
         durum_state["son_olay_zamani"] = tr_tam_zaman()
@@ -728,7 +735,7 @@ def komutu_uygula(komut: str):
         durum_guncelle(tur="ACIL", ifade="ACIL", metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})")
         hareket_ekle("KOMUT", "Komutla ACİL DURUM tetiklendi!")
     elif k == "SIFIRLA":
-        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
+        durum_guncelle(tur="HAZIR", ifade="NORMAL", metin=IDLE_METIN)
         hareket_ekle("KOMUT", "Komutla uyarılar sıfırlandı")
 
 
@@ -1094,6 +1101,10 @@ async def son_yanit_ses_getir(x_max_pcm: int = Header(default=VARSAYILAN_MAX_PCM
 
 @app.post("/zil")
 async def kapi_zili_bildir():
+    simdi = time.time()
+    if (simdi - durum_state["son_zil_ts"]) < 5.0:
+        return {"ok": True, "tekrar": True, "tur": "ZIL", "saat": durum_state["son_olay_zamani"]}
+    durum_state["son_zil_ts"] = simdi
     durum_state["son_olay_zamani"] = tr_tam_zaman()
     hareket_ekle("ZIL", "Kapı zili çaldı (Dış ünite)")
     durum_guncelle(tur="ZIL", ifade="MUTLU", metin=f"Kapıda misafir var! ({tr_saat()})")
@@ -1102,6 +1113,10 @@ async def kapi_zili_bildir():
 
 @app.post("/acil")
 async def acil_durum_bildir():
+    simdi = time.time()
+    if (simdi - durum_state["son_acil_ts"]) < 5.0:
+        return {"ok": True, "tekrar": True, "tur": "ACIL", "saat": durum_state["son_olay_zamani"]}
+    durum_state["son_acil_ts"] = simdi
     durum_state["son_olay_zamani"] = tr_tam_zaman()
     hareket_ekle("ACIL", "ACİL DURUM yardım çağrısı tetiklendi!")
     durum_guncelle(tur="ACIL", ifade="ACIL", metin=f"ACİL DURUM YARDIM ÇAĞRISI! ({tr_saat()})")
@@ -1169,7 +1184,7 @@ async def sesli_sor(request: Request, x_max_pcm: int = Header(default=VARSAYILAN
             hareket_ekle("AI", f"[{istek_id}][{komut}] {cevap}")
         else:
             hareket_ekle("AI", f"[{istek_id}] {cevap}")
-            durum_state["tur"], durum_state["ifade"], durum_state["metin"] = "HAZIR", "NORMAL", "Dinlemek için tuşa basılı tutun"
+            durum_state["tur"], durum_state["ifade"], durum_state["metin"] = "HAZIR", "NORMAL", IDLE_METIN
 
     if yanit_pcm:
         if guncel:
@@ -1192,9 +1207,17 @@ async def kamera_yukle(request: Request):
     veri = await request.body()
     if not veri:
         return {"ok": False, "hata": "Boş görüntü"}
+
+    simdi = time.time()
+    manuel_taze = kamera_state["son_istek_ts"] > kamera_state["son_yukleme_ts"]
+    if not manuel_taze and (simdi - kamera_state["son_yukleme_ts"]) < 5.0:
+        print("[KAMERA] 5 sn icindeki tekrar yukleme engellendi")
+        return {"ok": True, "tekrar": True, "id": kamera_state["id"], "saat": kamera_state["saat"]}
+
     kamera_state["id"] += 1
     kamera_state["jpeg"] = veri
     kamera_state["saat"] = tr_tam_zaman()
+    kamera_state["son_yukleme_ts"] = simdi
     kamera_state["istek"] = False
     hareket_ekle("KAMERA", f"Kapı kamerası fotoğraf çekti ({len(veri) // 1024} KB)")
     return {"ok": True, "id": kamera_state["id"], "boyut": len(veri), "saat": kamera_state["saat"]}
@@ -1210,19 +1233,24 @@ async def son_fotograf():
 @app.post("/kamera-istek")
 async def kamera_istek_olustur():
     kamera_state["istek"] = True
+    kamera_state["son_istek_ts"] = time.time()
     hareket_ekle("PANEL", "Web panelinden anlık fotoğraf istendi")
     return {"ok": True, "istek": True}
 
 
 @app.get("/kamera-istek")
 async def kamera_istek_durum():
-    return {"istek": kamera_state["istek"], "son_saat": kamera_state["saat"]}
+    # Tek kullanimlik: kamera istegi okudugu an sifirlanir, cift cekim yapmaz
+    istek_var = bool(kamera_state["istek"])
+    if istek_var:
+        kamera_state["istek"] = False
+    return {"istek": istek_var, "son_saat": kamera_state["saat"]}
 
 
 # ==================== WEB KONTROL PANELI UC NOKTALARI ====================
 @app.post("/panel-sifirla")
 async def panel_sifirla():
-    durum_guncelle(tur="HAZIR", ifade="NORMAL", metin="Dinlemek için tuşa basılı tutun")
+    durum_guncelle(tur="HAZIR", ifade="NORMAL", metin=IDLE_METIN)
     return {"ok": True}
 
 
@@ -1244,7 +1272,7 @@ async def panel_ifade_ayarla(request: Request):
     veri = await request.json()
     yeni_ifade = str(veri.get("ifade", "NORMAL")).upper()
     yeni_tur = str(veri.get("tur", "HAZIR")).upper()
-    metin = str(veri.get("metin", "")).strip() or "Dinlemek için tuşa basılı tutun"
+    metin = str(veri.get("metin", "")).strip() or IDLE_METIN
     hiz = hiz_degerini_sinirla(veri.get("hiz", durum_state["tts_hiz"]))
     pcm = await metni_pcm_yap(metin, max_pcm=VARSAYILAN_MAX_PCM, hiz=hiz) if (bool(veri.get("seslendir", False)) and metin) else b""
     hareket_ekle("MOD", f"Ekran modu değiştirildi: {yeni_tur} / {yeni_ifade} ({metin})")
@@ -1486,9 +1514,28 @@ async def ana_sayfa():
   .card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;}
   .card-head h2{font-size:15px;margin:0;color:#f1f5f9;}
   .sub{font-size:12px;color:var(--muted);}
-  .cam-box{position:relative;background:#070a10;border:1px solid var(--border);border-radius:10px;overflow:hidden;min-height:240px;display:flex;align-items:center;justify-content:center;}
-  .cam-box img{width:100%;max-height:340px;object-fit:contain;display:block;}
-  .cam-empty{position:absolute;color:var(--muted);font-size:13px;text-align:center;padding:20px;}
+
+  /* Kamera Zoom & Pan Kutusu */
+  .cam-box{position:relative;background:#070a10;border:1px solid var(--border);border-radius:10px;overflow:hidden;height:300px;display:flex;align-items:center;justify-content:center;user-select:none;touch-action:none;cursor:grab;}
+  .cam-box.dragging{cursor:grabbing;}
+  .cam-box img{max-width:100%;max-height:100%;object-fit:contain;display:block;transform-origin:center center;transition:transform 60ms ease-out;pointer-events:none;user-select:none;-webkit-user-drag:none;}
+  .cam-box.dragging img{transition:none;}
+  .cam-empty{position:absolute;color:var(--muted);font-size:13px;text-align:center;padding:20px;pointer-events:none;}
+  .cam-toolbar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;background:#0b0f17;border:1px solid var(--border);border-radius:10px;padding:7px 10px;}
+  .zoom-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+  .zoom-val{min-width:44px;text-align:center;font-size:12px;font-weight:700;color:#67e8f9;}
+  .cam-hint{font-size:11px;color:var(--muted);}
+
+  /* Tam Ekran Lightbox Modal */
+  .modal-bg{position:fixed;inset:0;background:rgba(5,8,15,.95);z-index:9999;display:none;flex-direction:column;}
+  .modal-bg.open{display:flex;}
+  .modal-top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 18px;background:#111827;border-bottom:1px solid var(--border);}
+  .modal-stage{flex:1;position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center;touch-action:none;user-select:none;cursor:grab;}
+  .modal-stage.dragging{cursor:grabbing;}
+  .modal-stage img{max-width:94vw;max-height:84vh;object-fit:contain;transform-origin:center center;transition:transform 60ms ease-out;pointer-events:none;user-select:none;-webkit-user-drag:none;}
+  .modal-stage.dragging img{transition:none;}
+  input[type="range"].zoom-slider{width:120px;accent-color:var(--cyan);cursor:pointer;}
+
   .btn-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;}
   button{background:var(--card-2);color:var(--text);border:1px solid var(--border);padding:9px 13px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;transition:.15s ease;}
   button:hover{border-color:var(--cyan);background:#1e293b;}
@@ -1502,7 +1549,7 @@ async def ana_sayfa():
   button.danger:hover{background:rgba(239,68,68,.28);}
   button.rec-on{background:#dc2626;border-color:#ef4444;color:#fff;animation:pulse 1.2s infinite;}
   button.live-on{background:#059669;border-color:#34d399;color:#fff;box-shadow:0 0 14px rgba(16,185,129,.45);}
-  button.sm{padding:7px 11px;font-size:12px;}
+  button.sm{padding:6px 10px;font-size:12px;}
   @keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.55);}50%{box-shadow:0 0 0 7px rgba(239,68,68,0);}}
   .speed-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;background:#0b0f17;border:1px solid var(--border);border-radius:10px;padding:8px 10px;margin-bottom:12px;}
   .speed-label{font-size:12px;color:var(--muted);font-weight:600;}
@@ -1562,7 +1609,7 @@ async def ana_sayfa():
 
   <div class="grid">
     <div>
-      <!-- 1. KAPI KAMERASI -->
+      <!-- 1. KAPI KAMERASI (ZOOM / PAN / TAM EKRAN) -->
       <div class="card">
         <div class="card-head">
           <div>
@@ -1571,18 +1618,28 @@ async def ana_sayfa():
           </div>
           <div class="btn-row">
             <button class="primary sm" onclick="fotoIste()">Anlık Fotoğraf Çek</button>
-            <a href="/son-fotograf" target="_blank" style="text-decoration:none"><button class="sm" type="button">Tam Boy Aç</button></a>
+            <button class="sm" type="button" onclick="modalAc()">⛶ Tam Ekran</button>
+            <a id="fotoIndir" href="/son-fotograf" download="sentio_kapi_foto.jpg" style="text-decoration:none"><button class="sm" type="button">İndir</button></a>
           </div>
         </div>
-        <div class="cam-box">
+        <div class="cam-box" id="camBox">
           <div class="cam-empty" id="camEmpty">Zile basıldığında veya fotoğraf istendiğinde görüntü hem burada hem iç ünite ekranında görünür.</div>
           <img id="kamImg" src="/son-fotograf"
                onload="this.style.display='block';document.getElementById('camEmpty').style.display='none';"
                onerror="this.style.display='none';document.getElementById('camEmpty').style.display='block';" />
         </div>
+        <div class="cam-toolbar">
+          <div class="zoom-controls">
+            <button class="sm" type="button" onclick="inlineViewer.step(-0.5)">− Küçült</button>
+            <span id="inlineZoomVal" class="zoom-val">100%</span>
+            <button class="sm" type="button" onclick="inlineViewer.step(0.5)">+ Yakınlaştır</button>
+            <button class="sm" type="button" onclick="inlineViewer.reset()">Sıfırla</button>
+          </div>
+          <span class="cam-hint">Tekerlek / çift tık: Yakınlaştır • Sürükle: Kaydır</span>
+        </div>
       </div>
 
-      <!-- 2. AYRI BOLUM: EV ICI SESLI DUYURU (YAZILI + MIKROFON) -->
+      <!-- 2. EV ICI SESLI DUYURU -->
       <div class="card">
         <div class="card-head">
           <div>
@@ -1631,7 +1688,7 @@ async def ana_sayfa():
         </div>
       </div>
 
-      <!-- 3. AYRI BOLUM: SENTIO AI ASISTAN (YAZILI + SESLI + CANLI LIVE) -->
+      <!-- 3. SENTIO AI ASISTAN -->
       <div class="card">
         <div class="card-head">
           <div>
@@ -1677,7 +1734,7 @@ async def ana_sayfa():
         </div>
         <div class="active-msg" id="durumMetin">Sistem durumu yükleniyor...</div>
         <div class="btn-row">
-          <button id="btnNormal" class="sm" onclick="modAyarla('HAZIR','NORMAL','Dinlemek için tuşa basılı tutun',false)">Normal Yüz</button>
+          <button id="btnNormal" class="sm" onclick="modAyarla('HAZIR','NORMAL','Konuşmak için BOOT tuşuna basılı tutun',false)">Normal Yüz</button>
           <button id="btnMutlu" class="sm" onclick="modAyarla('HAZIR','MUTLU','Merhaba, her şey yolunda!',true)">Mutlu Yüz</button>
           <button id="btnUyku" class="sm" onclick="modAyarla('HAZIR','UYKU','Uyku modu aktif',false)">Uyku Modu</button>
           <button id="btnAcil" class="sm danger" onclick="modAyarla('ACIL','ACIL','ACİL DURUM YARDIM ÇAĞRISI!',false)">Acil Durum Ekranı</button>
@@ -1732,9 +1789,122 @@ async def ana_sayfa():
   </div>
 </div>
 
+<!-- TAM EKRAN FOTOGRAF INCELEME MODALI -->
+<div id="fotoModal" class="modal-bg">
+  <div class="modal-top">
+    <div>
+      <strong style="font-size:14px;">Kapı Kamerası — Tam Ekran İnceleme</strong>
+      <div class="sub" id="modalSaat">Görüntü bekleniyor</div>
+    </div>
+    <div class="zoom-controls">
+      <button class="sm" type="button" onclick="modalViewer.step(-0.5)">−</button>
+      <input id="modalZoomSlider" class="zoom-slider" type="range" min="1" max="6" step="0.1" value="1" oninput="modalViewer.setScale(parseFloat(this.value))" />
+      <span id="modalZoomVal" class="zoom-val">100%</span>
+      <button class="sm" type="button" onclick="modalViewer.step(0.5)">+</button>
+      <button class="sm" type="button" onclick="modalViewer.reset()">Sıfırla</button>
+      <a id="modalIndir" href="/son-fotograf" download="sentio_kapi_foto.jpg" style="text-decoration:none"><button class="sm primary" type="button">İndir</button></a>
+      <button class="sm danger" type="button" onclick="modalKapat()">✕ Kapat</button>
+    </div>
+  </div>
+  <div id="modalStage" class="modal-stage">
+    <img id="modalImg" src="/son-fotograf" alt="Kapı Kamerası" />
+  </div>
+</div>
+
 <script>
-let sonFotoSaat="",sonKayitSaat="",aktifHiz=1.0,hizYuklendi=false,yenileniyor=false;
+let sonFotoId=0,sonKayitSaat="",aktifHiz=1.0,hizYuklendi=false,yenileniyor=false;
 const escHtml=s=>String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+
+// ==================== INTERAKTIF ZOOM / PAN GORUNTULEYICI ====================
+function createZoomViewer(boxEl,imgEl,valEl,sliderEl){
+  let scale=1,tx=0,ty=0,dragging=false,sx=0,sy=0,pinchDist=0,pinchScale=1;
+  const clamp=(v,mn,mx)=>Math.max(mn,Math.min(mx,v));
+
+  function apply(){
+    if(scale<=1.01){scale=1;tx=0;ty=0;}
+    const maxPanX=(boxEl.clientWidth*(scale-1))/2+60;
+    const maxPanY=(boxEl.clientHeight*(scale-1))/2+60;
+    tx=clamp(tx,-maxPanX,maxPanX);
+    ty=clamp(ty,-maxPanY,maxPanY);
+    imgEl.style.transform=`translate(${tx}px,${ty}px) scale(${scale.toFixed(3)})`;
+    if(valEl) valEl.textContent=Math.round(scale*100)+'%';
+    if(sliderEl) sliderEl.value=scale.toFixed(1);
+  }
+  function setScale(s){scale=clamp(s,1,6);apply();}
+  function step(d){setScale(scale+d);}
+  function reset(){scale=1;tx=0;ty=0;apply();}
+
+  boxEl.addEventListener('wheel',e=>{
+    e.preventDefault();
+    step(e.deltaY<0?0.35:-0.35);
+  },{passive:false});
+
+  boxEl.addEventListener('dblclick',()=>{
+    if(scale>1.2) reset(); else setScale(2.5);
+  });
+
+  boxEl.addEventListener('pointerdown',e=>{
+    if(scale<=1||e.pointerType==='touch') return;
+    dragging=true;sx=e.clientX-tx;sy=e.clientY-ty;
+    boxEl.classList.add('dragging');
+    try{boxEl.setPointerCapture(e.pointerId);}catch(_){}
+  });
+  boxEl.addEventListener('pointermove',e=>{
+    if(!dragging) return;
+    tx=e.clientX-sx;ty=e.clientY-sy;apply();
+  });
+  const stopDrag=()=>{dragging=false;boxEl.classList.remove('dragging');};
+  boxEl.addEventListener('pointerup',stopDrag);
+  boxEl.addEventListener('pointercancel',stopDrag);
+
+  boxEl.addEventListener('touchstart',e=>{
+    if(e.touches.length===2){
+      pinchDist=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);
+      pinchScale=scale;dragging=false;
+    }else if(e.touches.length===1&&scale>1){
+      dragging=true;sx=e.touches[0].clientX-tx;sy=e.touches[0].clientY-ty;
+      boxEl.classList.add('dragging');
+    }
+  },{passive:true});
+  boxEl.addEventListener('touchmove',e=>{
+    if(e.touches.length===2&&pinchDist>0){
+      e.preventDefault();
+      const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);
+      setScale(pinchScale*(d/pinchDist));
+    }else if(e.touches.length===1&&dragging){
+      e.preventDefault();
+      tx=e.touches[0].clientX-sx;ty=e.touches[0].clientY-sy;apply();
+    }
+  },{passive:false});
+  boxEl.addEventListener('touchend',()=>{pinchDist=0;stopDrag();});
+
+  return {setScale,step,reset};
+}
+
+const inlineViewer=createZoomViewer(
+  document.getElementById('camBox'),
+  document.getElementById('kamImg'),
+  document.getElementById('inlineZoomVal'),
+  null
+);
+const modalViewer=createZoomViewer(
+  document.getElementById('modalStage'),
+  document.getElementById('modalImg'),
+  document.getElementById('modalZoomVal'),
+  document.getElementById('modalZoomSlider')
+);
+
+function modalAc(){
+  const m=document.getElementById('fotoModal');
+  document.getElementById('modalImg').src=document.getElementById('kamImg').src;
+  document.getElementById('modalSaat').textContent=document.getElementById('fotoSaat').textContent;
+  modalViewer.reset();
+  m.classList.add('open');
+}
+function modalKapat(){
+  document.getElementById('fotoModal').classList.remove('open');
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape') modalKapat();});
 
 // ==================== TARAYICI MIKROFON & YANKI KORUMALI LIVE MOTORU ====================
 let micCtx=null,micStream=null,micSrc=null,micProc=null,micGain=null;
@@ -1897,7 +2067,6 @@ async function mikrofonAc(tip){
   micSrc.connect(micProc);micProc.connect(micGain);micGain.connect(micCtx.destination);
 }
 
-// 1) EV ICI SESLI DUYURU MIKROFONU
 async function duyuruMikrofonTetikle(){
   const durum=document.getElementById('duyuruDurum');
   if(aktifKayitTip==='duyuru'){
@@ -1927,7 +2096,6 @@ async function duyuruMikrofonTetikle(){
   }catch(e){durum.textContent='Mikrofon açılamadı: '+e.message;}
 }
 
-// 2) AI TEK SORU MIKROFONU
 async function aiMikrofonTetikle(){
   const durum=document.getElementById('aiDurum');
   if(aktifKayitTip==='ai'){
@@ -1961,7 +2129,6 @@ async function aiMikrofonTetikle(){
   }catch(e){durum.textContent='Mikrofon açılamadı: '+e.message;}
 }
 
-// 3) CANLI SOHBET (LIVE MODE + ESP32 YANKI KILIDI)
 async function liveSohbetTetikle(){
   const durum=document.getElementById('aiDurum');
   if(aktifKayitTip==='live'){
@@ -2111,10 +2278,19 @@ async function yenile(){
       ? d.hareketler.map(h=>`<li class="log-item"><span class="tag ${escHtml(h.tur)}">${escHtml(h.tur)}</span><div class="log-body"><div>${escHtml(h.aciklama)}</div><div class="log-time">${escHtml(h.zaman)}</div></div></li>`).join('')
       : '<li class="log-item"><span class="sub">Henüz hareket kaydı bulunmuyor.</span></li>';
 
-    if(d.foto_var&&d.foto_saat!==sonFotoSaat){
-      sonFotoSaat=d.foto_saat;
+    if(d.foto_var&&d.foto_id!==sonFotoId){
+      sonFotoId=d.foto_id;
+      const yeniUrl='/son-fotograf?t='+Date.now();
       document.getElementById('fotoSaat').textContent='Son Çekim: '+d.foto_saat;
-      document.getElementById('kamImg').src='/son-fotograf?t='+Date.now();
+      document.getElementById('kamImg').src=yeniUrl;
+      document.getElementById('fotoIndir').href=yeniUrl;
+      document.getElementById('modalIndir').href=yeniUrl;
+      inlineViewer.reset();
+      if(document.getElementById('fotoModal').classList.contains('open')){
+        document.getElementById('modalImg').src=yeniUrl;
+        document.getElementById('modalSaat').textContent='Son Çekim: '+d.foto_saat;
+        modalViewer.reset();
+      }
     }
   }catch(e){}finally{yenileniyor=false;}
 }
