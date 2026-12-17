@@ -55,18 +55,29 @@ TTS_SES_ADI = os.environ.get("TTS_VOICE", "tr-TR-AhmetNeural").strip()
 TTS_SAMPLE_RATE = 16000
 VARSAYILAN_MAX_PCM = 960000
 KARAKTER_PER_SANIYE = 20
-MAX_AI_KARAKTER = 260
+MAX_AI_KARAKTER = 320
 IDLE_METIN = "Konuşmak için BOOT tuşuna basılı tutun"
-ANLASILMADI_MESAJI = "Seni tam anlayamadım, tekrar sorar mısın?"
-SUNUCU_GECIKTI_MESAJI = "Yapay zeka sunucusu şu an gecikti, biraz sonra tekrar sorar mısın?"
+ANLASILMADI_MESAJI = "Seni tam anlayamadım, tekrar söyler misin?"
+SUNUCU_GECIKTI_MESAJI = "Şu an bağlantıda kısa bir gecikme var, birazdan tekrar sorar mısın?"
 
-MAX_HAFIZA_TUR = 4
-HAFIZA_SURESI_SN = 900
+GECERLI_KOMUTLAR = {
+    "FOTO_CEK",
+    "MOD_UYKU",
+    "MOD_MUTLU",
+    "MOD_NORMAL",
+    "ZIL_CAL",
+    "ACIL_DURUM",
+    "SIFIRLA",
+}
+
+MAX_HAFIZA_TUR = 6
+HAFIZA_SURESI_SN = 1200
 TR_TZ = timezone(timedelta(hours=3))
 AYLAR = [
     "", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
     "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
 ]
+GUNLER = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
 
 
 def tr_saat() -> str:
@@ -89,7 +100,7 @@ def tr_ay_yil() -> str:
 
 def tr_tarih_uzun() -> str:
     s = datetime.now(TR_TZ)
-    return f"{tr_tarih_kisa()}, saat {s.strftime('%H:%M')}"
+    return f"{tr_tarih_kisa()} {GUNLER[s.weekday()]}, saat {s.strftime('%H:%M')}"
 
 
 def header_metin_kodla(metin: str) -> str:
@@ -212,7 +223,7 @@ def hafizaya_ekle(soru: str, cevap: str, guncel: bool = False, ana_konu: str = "
     if not s or not c or c in (ANLASILMADI_MESAJI, SUNUCU_GECIKTI_MESAJI):
         return
     gecmis = hafiza_getir()
-    gecmis.append({"soru": s[:200], "cevap": c[:260], "konu": (ana_konu or s)[:140], "zaman": time.time(), "guncel": bool(guncel)})
+    gecmis.append({"soru": s[:220], "cevap": c[:320], "konu": (ana_konu or s)[:160], "zaman": time.time(), "guncel": bool(guncel)})
     durum_state["sohbet_gecmisi"] = gecmis[-MAX_HAFIZA_TUR:]
 
 
@@ -249,6 +260,108 @@ def yeni_soru_icin_temizle(istek_id: str):
     durum_state["esp_ses_kuyruk_zamani"] = 0.0
     durum_state["son_yanit_pcm"] = b""
     durum_state["son_yanit_metin"] = ""
+
+
+# ==================== TURKCE TELAFFUZ & TTS NORMALIZASYON MOTORU ====================
+def _sayi_yon_eki(n: int) -> str:
+    """Turkce unlu uyumuna gore skor ekini uretir (0'a, 1'e, 2'ye, 6'ya, 10'a...)."""
+    if n == 0:
+        return "0'a"
+    if n == 10:
+        return "10'a"
+    son = n % 10
+    ekler = {0: "'a", 1: "'e", 2: "'ye", 3: "'e", 4: "'e", 5: "'e", 6: "'ya", 7: "'ye", 8: "'e", 9: "'a"}
+    return f"{n}{ekler.get(son, chr(39) + 'e')}"
+
+
+def tts_metni_hazirla(metin: str) -> str:
+    """Ekranda temiz duran metni Edge-TTS'in dogal ve hatasiz okuyacagi Turkce forma cevirir."""
+    t = (metin or "").strip()
+    if not t:
+        return ""
+
+    # Komut etiketi, markdown link, kaynak numarasi ve URL temizligi
+    t = re.sub(r"\[KOMUT:[A-Z_]+\]", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
+    t = re.sub(r"\[\d+(?:\s*,\s*\d+)*\]", "", t)
+    t = re.sub(r"https?://\S+|www\.\S+", "", t)
+
+    # Emoji ve okunmayan ozel sembolleri kaldir
+    t = re.sub(r"[\U00010000-\U0010FFFF\u2600-\u27BF]+", " ", t)
+
+    # Sicaklik, yuzde ve para birimleri
+    t = re.sub(r"(-?\d+(?:[.,]\d+)?)\s*°\s*[Cc]\b", r"\1 derece", t)
+    t = re.sub(r"(-?\d+(?:[.,]\d+)?)\s*°\s*[Ff]\b", r"\1 fahrenhayt", t)
+    t = t.replace("°", " derece ")
+    t = re.sub(r"%\s*(\d+(?:[.,]\d+)?)", r"yüzde \1", t)
+    t = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", r"yüzde \1", t)
+    t = re.sub(r"₺\s*(\d+(?:[.,]\d+)?)", r"\1 Türk lirası", t)
+    t = re.sub(r"(\d+(?:[.,]\d+)?)\s*₺", r"\1 Türk lirası", t)
+    t = re.sub(r"\$\s*(\d+(?:[.,]\d+)?)", r"\1 dolar", t)
+    t = re.sub(r"(\d+(?:[.,]\d+)?)\s*\$", r"\1 dolar", t)
+    t = re.sub(r"€\s*(\d+(?:[.,]\d+)?)", r"\1 avro", t)
+    t = re.sub(r"(\d+(?:[.,]\d+)?)\s*€", r"\1 avro", t)
+    t = re.sub(r"\bTL\b", "Türk lirası", t)
+    t = re.sub(r"\bUSD\b", "dolar", t)
+    t = re.sub(r"\bEUR\b", "avro", t)
+
+    # Mac skoru baglami varsa "2-1" -> "2'ye 1" yap (iki tire bir diye okunmasin)
+    mac_baglami = any(k in t.lower() for k in ("maç", "skor", "yendi", "yenildi", "kazandı", "berabere", "mağlup", "galip", "derbi", "gol", "lig", "penaltı"))
+    if mac_baglami:
+        def _skor_degis(m):
+            return f"{_sayi_yon_eki(int(m.group(1)))} {int(m.group(2))}"
+        t = re.sub(r"\b([0-9]|1[0-9])\s*[-–]\s*([0-9]|1[0-9])\b", _skor_degis, t)
+
+    # Olcu ve zaman kisaltmalari
+    birimler = [
+        (r"\bkm\s*/\s*(?:s|sa|h)\b", "kilometre saat"),
+        (r"\bm\s*/\s*s\b", "metre saniye"),
+        (r"\b(\d+(?:[.,]\d+)?)\s*dk\.?\b", r"\1 dakika"),
+        (r"\b(\d+(?:[.,]\d+)?)\s*sn\.?\b", r"\1 saniye"),
+        (r"\b(\d+(?:[.,]\d+)?)\s*sa\.?\b", r"\1 saat"),
+        (r"\b(\d+(?:[.,]\d+)?)\s*kg\.?\b", r"\1 kilogram"),
+        (r"\b(\d+(?:[.,]\d+)?)\s*gr\.?\b", r"\1 gram"),
+        (r"\b(\d+(?:[.,]\d+)?)\s*cm\.?\b", r"\1 santimetre"),
+        (r"\b(\d+(?:[.,]\d+)?)\s*mm\.?\b", r"\1 milimetre"),
+        (r"\b(\d+(?:[.,]\d+)?)\s*km\.?\b", r"\1 kilometre"),
+        (r"\b(\d+(?:[.,]\d+)?)\s*m\b", r"\1 metre"),
+    ]
+    for pat, rep in birimler:
+        t = re.sub(pat, rep, t, flags=re.IGNORECASE)
+
+    # Unvan, kisaltma ve teknik terim telaffuzlari
+    terimler = [
+        (r"\bProf\.\s*", "Profesör "),
+        (r"\bDoç\.\s*", "Doçent "),
+        (r"\bDr\.\s*", "Doktor "),
+        (r"\bAv\.\s*", "Avukat "),
+        (r"\bvs\.?\b", "vesaire"),
+        (r"\bvb\.?\b", "ve benzeri"),
+        (r"\börn\.?\b", "örneğin"),
+        (r"\byy\.?\b", "yüzyıl"),
+        (r"\bWi-?Fi\b", "Vayfay"),
+        (r"\bESP32\b", "E S P 32"),
+        (r"\bAI\b", "yapay zekâ"),
+        (r"\bTTS\b", "seslendirme"),
+        (r"\bSTT\b", "ses tanıma"),
+        (r"\bLED\b", "led"),
+        (r"\bGPS\b", "ci pi es"),
+        (r"\bUSB\b", "u s b"),
+    ]
+    for pat, rep in terimler:
+        t = re.sub(pat, rep, t, flags=re.IGNORECASE)
+
+    # Ondalik sayilardaki noktayi (tarih olmayan) virgule cevir: 41.85 -> 41,85
+    t = re.sub(r"(?<!\d\.)(?<!\.)\b(\d+)\.(\d{1,2})\b(?!\.\d)", r"\1,\2", t)
+
+    # Dogal nefes akisi icin noktalama duzenlemesi
+    t = t.replace("...", ".").replace("…", ".")
+    t = re.sub(r"[()\[\]\"“”`*_#>~]", " ", t)
+    t = re.sub(r"(?<!\d):|:(?!\d)", ", ", t)
+    t = t.replace(";", ", ")
+    t = re.sub(r"\s+([,.!?])", r"\1", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
 
 
 # ==================== SES ISLEME (ESP32 HAM + TARAYICI MIKROFON) ====================
@@ -341,7 +454,7 @@ def cevabi_sigdir(metin: str, max_pcm: int, hiz: float = 1.0) -> str:
     sinir_pcm = max_pcm if (max_pcm and max_pcm > 0) else VARSAYILAN_MAX_PCM
     saniye = sinir_pcm / float(TTS_SAMPLE_RATE * 2)
     sinir_karakter = min(MAX_AI_KARAKTER, int(saniye * KARAKTER_PER_SANIYE * hiz_degerini_sinirla(hiz)))
-    return kisalt_cumle(metin, max(60, sinir_karakter))
+    return kisalt_cumle(metin, max(70, sinir_karakter))
 
 
 async def _edge_mp3_al(metin: str, hiz: float = 1.0) -> bytearray:
@@ -355,11 +468,14 @@ async def _edge_mp3_al(metin: str, hiz: float = 1.0) -> bytearray:
 
 async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "", hiz: float | None = None) -> bytes:
     hedef_hiz = hiz_degerini_sinirla(durum_state["tts_hiz"] if hiz is None else hiz)
+    okunacak = tts_metni_hazirla(metin)
+    if not okunacak:
+        return b""
     try:
         mp3_buf = bytearray()
         for idx, d_hiz in enumerate([hedef_hiz, 0.5 if hedef_hiz < 0.5 else hedef_hiz]):
             try:
-                mp3_buf = await asyncio.wait_for(_edge_mp3_al(metin, hiz=d_hiz), timeout=14.0)
+                mp3_buf = await asyncio.wait_for(_edge_mp3_al(okunacak, hiz=d_hiz), timeout=14.0)
                 if len(mp3_buf) >= 100:
                     break
             except Exception as edge_err:
@@ -370,7 +486,7 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "", hiz: f
             def _gtts_ram() -> bytes:
                 from gtts import gTTS
                 b = io.BytesIO()
-                gTTS(text=metin, lang="tr", slow=(hedef_hiz <= 0.8)).write_to_fp(b)
+                gTTS(text=okunacak, lang="tr", slow=(hedef_hiz <= 0.8)).write_to_fp(b)
                 return b.getvalue()
             mp3_buf = bytearray(await asyncio.wait_for(asyncio.to_thread(_gtts_ram), timeout=20.0))
 
@@ -383,14 +499,30 @@ async def metni_pcm_yap(metin: str, max_pcm: int = 0, istek_id: str = "", hiz: f
         return b""
 
 
-# ==================== GROQ WHISPER + GEMINI STT ====================
+# ==================== GROQ WHISPER + HAYALET FILTRESI + GEMINI STT ====================
 WHISPER_HAYALETLER = (
     "altyazı",
     "izlediğiniz için teşekkür",
     "abone olmayı unutmayın",
     "kanalıma abone",
     "beğenmeyi unutmayın",
+    "yayını beğen",
+    "çeviri:",
+    "seslendirme:",
+    "müzik",
 )
+
+
+def tekrarli_hayalet_mi(metin: str) -> bool:
+    """'Te, fi, fi, fi' veya ayni kelimenin pes pese tekrarlandigi STT halucinasyonunu yakalar."""
+    parcalar = re.findall(r"[a-zçğıöşü0-9]+", (metin or "").lower())
+    if len(parcalar) >= 4:
+        if len(set(parcalar)) <= 2:
+            return True
+        en_cok = max(parcalar.count(w) for w in set(parcalar))
+        if en_cok >= 3 and (en_cok / float(len(parcalar))) >= 0.60:
+            return True
+    return False
 
 
 def transkript_gecerli_mi(metin: str) -> bool:
@@ -399,7 +531,9 @@ def transkript_gecerli_mi(metin: str) -> bool:
     t = metin.strip().lower()
     if len(re.sub(r"[^a-zçğıöşü0-9]", "", t)) < 2:
         return False
-    if any(h in t for h in WHISPER_HAYALETLER) and len(t) < 42:
+    if any(h in t for h in WHISPER_HAYALETLER) and len(t) < 48:
+        return False
+    if tekrarli_hayalet_mi(t):
         return False
     return True
 
@@ -436,8 +570,9 @@ async def groq_ses_coz(wav_bytes: bytes, istek_id: str = "") -> tuple[str, bool,
                 if segler:
                     ort_logprob = sum(float(s.get("avg_logprob", -0.3)) for s in segler) / len(segler)
                     max_no_speech = max(float(s.get("no_speech_prob", 0.0)) for s in segler)
-                    print(f"[{istek_id}][WHISPER] metin='{metin}' logprob={ort_logprob:.2f} no_speech={max_no_speech:.2f}")
-                    if ort_logprob < -0.68 or max_no_speech > 0.55:
+                    max_cr = max(float(s.get("compression_ratio", 1.0)) for s in segler)
+                    print(f"[{istek_id}][WHISPER] metin='{metin}' lp={ort_logprob:.2f} ns={max_no_speech:.2f} cr={max_cr:.2f}")
+                    if ort_logprob < -0.60 or max_no_speech > 0.50 or max_cr > 2.35:
                         dusuk_guven = True
                 if not transkript_gecerli_mi(metin):
                     return "", True
@@ -467,9 +602,13 @@ async def gemini_ses_coz(wav_bytes: bytes, istek_id: str = "") -> str:
                     model=model_adi,
                     contents=[
                         types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                        "Bu ses kaydında arka planda hışırtı olabilir. Sadece konuşan kişinin Türkçe olarak söylediği tam cümleyi yaz. Başka hiçbir yorum ekleme; insan konuşması yoksa boş bırak.",
+                        (
+                            "Bu ses kaydı akıllı ev asistanı Sentio'ya konuşan bir kullanıcıya aittir; arka planda hışırtı olabilir. "
+                            "Sadece konuşan kişinin söylediği Türkçe cümleyi doğru imla ve noktalama ile yaz. "
+                            "Yorum veya açıklama ekleme; anlaşılır insan konuşması yoksa tamamen boş bırak."
+                        ),
                     ],
-                    config=types.GenerateContentConfig(thinking_config=_model_icin_dusunme(model_adi)),
+                    config=types.GenerateContentConfig(temperature=0.0, thinking_config=_model_icin_dusunme(model_adi)),
                 )
                 metin = temiz_ses_metni(yanit.text or "")
                 if transkript_gecerli_mi(metin):
@@ -559,10 +698,10 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, gecmis: list[dict]
         for groq_model in modeller:
             for ceza_aktif in (True, False):
                 try:
-                    govde = {"model": groq_model, "messages": mesajlar, "temperature": 0.2, "max_tokens": 280}
+                    govde = {"model": groq_model, "messages": mesajlar, "temperature": 0.3, "max_tokens": 260}
                     if ceza_aktif:
-                        govde["frequency_penalty"] = 0.6
-                        govde["presence_penalty"] = 0.3
+                        govde["frequency_penalty"] = 0.5
+                        govde["presence_penalty"] = 0.25
                     req = urllib.request.Request(
                         "https://api.groq.com/openai/v1/chat/completions",
                         data=json.dumps(govde).encode("utf-8"),
@@ -573,7 +712,7 @@ async def groq_metin_yanitla(soru: str, sistem_talimati: str, gecmis: list[dict]
                         if resp.status == 200:
                             sec = json.loads(resp.read().decode("utf-8")).get("choices") or []
                             if sec:
-                                yanit = temiz_ses_metni(sec[0].get("message", {}).get("content", ""))
+                                yanit = (sec[0].get("message", {}).get("content", "") or "").strip()
                                 if yanit:
                                     print(f"[{istek_id}][GROQ] model={groq_model} OK")
                                     return yanit, ""
@@ -610,7 +749,11 @@ def takip_sorusu_mu(metin: str, gecmis: list[dict]) -> bool:
     if not metin or not gecmis:
         return False
     m = metin.strip().lower()
-    ipuclari = ("peki", "golleri", "kimler attı", "kim attı", "onun", "bunun", "o maç", "bu maç", "sonraki maç", "nerede oynandı", "kaçta", "hayır", "yanlış", "emin misin", "olmasın", "tekrar bak", "ya yarın")
+    ipuclari = (
+        "peki", "golleri", "kimler attı", "kim attı", "onun", "bunun", "o maç", "bu maç",
+        "sonraki maç", "nerede oynandı", "kaçta", "hayır", "yanlış", "emin misin", "olmasın",
+        "tekrar bak", "ya yarın", "devamı", "daha detaylı", "biraz daha", "o kişi", "o yer",
+    )
     return any(k in m for k in ipuclari) or (len(m.split()) <= 4 and gecmis[-1].get("guncel", False))
 
 
@@ -619,11 +762,12 @@ def canli_arama_gerekli_mi(metin: str, gecmis: list[dict] | None = None) -> bool
         return False
     m = metin.lower()
     anahtarlar = (
-        "hava", "derece", "sıcaklık", "yağmur", "kar ", "rüzgar",
-        "maç", "sonmaç", "skor", "kaç kaç", "puan", "lig", "fikstür", "derbi", "gol",
-        "dolar", "euro", "altın", "gram", "kur", "borsa", "bitcoin",
-        "haber", "gündem", "son dakika", "bugün", "yarın", "dün", "bu hafta",
+        "hava", "derece", "sıcaklık", "yağmur", "kar ", "rüzgar", "nem ",
+        "maç", "sonmaç", "skor", "kaç kaç", "puan", "lig", "fikstür", "derbi", "gol", "şampiyon",
+        "dolar", "euro", "avro", "altın", "gram", "çeyrek", "kur", "borsa", "bitcoin", "kripto", "faiz",
+        "haber", "gündem", "son dakika", "son durum", "bugün", "yarın", "dün", "bu hafta", "bu akşam",
         "kim kazandı", "ne zaman", "saat kaç", "fiyat", "deprem", "nöbetçi eczane",
+        "namaz", "ezan", "iftar", "sahur", "güncel", "en son", "yeni çıktı", "kaç yaşında",
     )
     if any(k in m for k in anahtarlar):
         return True
@@ -634,14 +778,14 @@ def arama_sorgusu_hazirla(transkript: str, gecmis: list[dict] | None = None) -> 
     temiz = transkript.strip()
     if gecmis and takip_sorusu_mu(temiz, gecmis):
         ana_konu = gecmis[-1].get("konu") or gecmis[-1].get("soru", "")
-        sorgu = ana_konu if any(w in temiz.lower() for w in ("hayır", "yanlış", "emin misin", "olmasın", "tekrar bak")) else f"{ana_konu} {temiz}"[:130]
+        sorgu = ana_konu if any(w in temiz.lower() for w in ("hayır", "yanlış", "emin misin", "olmasın", "tekrar bak")) else f"{ana_konu} {temiz}"[:140]
     else:
         sorgu = temiz
 
     m = sorgu.lower()
-    if any(w in m for w in ("bugün", "yarın", "dün", "hava", "derece", "sıcaklık")):
+    if any(w in m for w in ("bugün", "yarın", "dün", "hava", "derece", "sıcaklık", "namaz", "ezan", "nöbetçi")):
         return f"{sorgu} {tr_tarih_kisa()}"
-    if any(w in m for w in ("maç", "sonmaç", "skor", "kaç kaç", "gol", "puan", "haber", "kur")):
+    if any(w in m for w in ("maç", "sonmaç", "skor", "kaç kaç", "gol", "puan", "haber", "kur", "dolar", "altın")):
         return f"{sorgu} {tr_ay_yil()}"
     return sorgu
 
@@ -666,9 +810,9 @@ def tavily_web_ara_sync(sorgu: str, istek_id: str = "") -> str:
                     parcalar = []
                     ozet = str(veri.get("answer", "")).strip()
                     if ozet:
-                        parcalar.append(f"Özet: {ozet[:260]}")
+                        parcalar.append(f"Özet: {ozet[:280]}")
                     for r in (veri.get("results") or [])[:3]:
-                        icerik = str(r.get("content", "")).strip()[:220]
+                        icerik = str(r.get("content", "")).strip()[:240]
                         if icerik:
                             parcalar.append(f"- {str(r.get('title', '')).strip()}: {icerik}")
                     if parcalar:
@@ -683,7 +827,7 @@ async def tavily_web_ara(sorgu: str, istek_id: str = "") -> str:
     return await asyncio.to_thread(tavily_web_ara_sync, sorgu, istek_id)
 
 
-# ==================== KOMUT ALGILAYICI & GEMINI MOTORU ====================
+# ==================== KOMUT ALGILAYICI & PROFESYONEL AI MOTORU ====================
 class SentioKomutYaniti(BaseModel):
     soru: str
     cevap: str
@@ -691,24 +835,37 @@ class SentioKomutYaniti(BaseModel):
 
 
 def hizli_komut_bul(metin: str) -> tuple[str, str] | None:
-    if not metin or len(metin) > 75:
+    if not metin or len(metin) > 85:
         return None
     m = metin.lower()
-    if any(k in m for k in ("kapıya bak", "kapiya bak", "fotoğraf çek", "fotograf cek", "kim gelmiş", "kim gelmis", "kamerayı aç", "kamerayi ac")):
-        return "FOTO_CEK", "Kapı kamerasından hemen fotoğraf çekip ekrana yansıtıyorum."
-    if any(k in m for k in ("uyku moduna", "uyu ", "uyumaya", "iyi geceler")):
+    if any(k in m for k in ("kapıya bak", "kapiya bak", "kapıda kim", "kapida kim", "fotoğraf çek", "fotograf cek", "foto çek", "kim gelmiş", "kim gelmis", "kamerayı aç", "kamerayi ac")):
+        return "FOTO_CEK", "Hemen kapı kamerasından görüntü alıp ekrana yansıtıyorum."
+    if any(k in m for k in ("uyku moduna", "ekranı uyut", "ekrani uyut", "uyumaya geç", "iyi geceler")):
         return "MOD_UYKU", "Uyku moduna geçiyorum, iyi geceler."
     if any(k in m for k in ("mutlu ol", "gülümse", "gulumse", "mutlu mod")):
-        return "MOD_MUTLU", "Mutlu moda geçtim, keyfim yerinde!"
-    if any(k in m for k in ("normal moda", "uyan", "hazır ol", "hazir ol")):
-        return "MOD_NORMAL", "Normal moda döndüm, konuşmak için hazırım."
+        return "MOD_MUTLU", "Mutlu moda geçtim, keyfim yerinde."
+    if any(k in m for k in ("normal moda", "normal yüz", "uyan sentio", "hazır ol", "hazir ol")):
+        return "MOD_NORMAL", "Normal moda döndüm, dinlemeye hazırım."
     if any(k in m for k in ("zili çal", "zili cal", "zil test")):
         return "ZIL_CAL", "İç ünite kapı zilini test ediyorum."
     if any(k in m for k in ("acil durum", "yardım çağır", "yardim cagir")):
         return "ACIL_DURUM", "Acil durum yardım çağrısı başlatıldı!"
-    if any(k in m for k in ("alarmı kapat", "alarmi kapat", "uyarıyı kapat", "uyariyi kapat", "uyarıyı sustur", "sıfırla")):
-        return "SIFIRLA", "Uyarılar sıfırlandı."
+    if any(k in m for k in ("alarmı kapat", "alarmi kapat", "alarmı sustur", "uyarıyı kapat", "uyariyi kapat", "uyarıyı sustur", "ekranı sıfırla", "uyarıları sıfırla")):
+        return "SIFIRLA", "Uyarılar sıfırlandı, normal moda dönüyorum."
     return None
+
+
+def komut_etiketi_ayikla(metin: str) -> tuple[str, str]:
+    """LLM yanitinin sonundaki [KOMUT:XXX] etiketini yakalar ve metinden temizler."""
+    ham = metin or ""
+    eslesme = re.search(r"\[KOMUT\s*:\s*([A-Za-z_]+)\]", ham, flags=re.IGNORECASE)
+    komut = "YOK"
+    if eslesme:
+        aday = eslesme.group(1).strip().upper()
+        if aday in GECERLI_KOMUTLAR:
+            komut = aday
+        ham = re.sub(r"\[KOMUT\s*:\s*[A-Za-z_]+\]", "", ham, flags=re.IGNORECASE)
+    return temiz_ses_metni(ham), komut
 
 
 def komutu_uygula(komut: str):
@@ -741,7 +898,10 @@ def komutu_uygula(komut: str):
 
 def temiz_ses_metni(metin: str) -> str:
     t = re.sub(r"<think>.*?</think>", "", metin or "", flags=re.DOTALL | re.IGNORECASE)
-    t = re.sub(r"\s+", " ", re.sub(r"[*_`#>]+", "", t)).strip()
+    t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
+    t = re.sub(r"\[\d+(?:\s*,\s*\d+)*\]", "", t)
+    t = re.sub(r"[*_`#>~]+", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
     gorulen, temiz_liste = set(), []
     for c in re.split(r"(?<=[.!?])\s+", t):
         k = c.strip().lower()
@@ -856,32 +1016,45 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
         return tavily_cache["baglam"]
 
     sohbet_talimati = (
-        f"Sen Sentio adında ev içi akıllı robot asistan ve kapı zili iç ünitesisin. Bugün {tr_tarih_uzun()}. "
-        "Evdeki kişilerle doğrudan konuşuyorsun; sorulara doğal, doğru ve net Türkçe cevap ver. "
-        "En fazla 2 kısa cümle (maksimum 30 kelime) yaz; tekrar yapma, liste veya markdown kullanma. "
-        "Skorlarda ilk takımın sayısı ilk takıma, ikinci sayı ikinci takıma aittir. "
-        f"Sadece cümle tamamen anlamsızsa '{ANLASILMADI_MESAJI}' yaz."
+        f"Sen Sentio adında profesyonel, nazik ve zeki bir ev içi akıllı robot asistansın. "
+        f"Güncel zaman: {tr_tarih_uzun()} (Türkiye saati). "
+        "ANLAMA KURALLARI: Kullanıcının sözü ses tanımadan geldiği için ufak harf, telaffuz veya ek kaymaları olabilir; "
+        "yazım hatasına takılma, bağlamdan asıl niyeti doğru kavrayıp doğrudan cevap ver. "
+        "YANIT ÜSLUBU: Cevabın hoparlörden sesli okunacak. Doğal, akıcı ve kusursuz Türkçe konuşma dili kullan. "
+        "'Bir yapay zekâ olarak', 'arama sonuçlarına göre' veya 'kaynaklarda' gibi robotik kalıplar kullanma; doğrudan bilgiyi ver. "
+        "En fazla 2 kısa ve öz cümle (maksimum 38 kelime) yaz. Madde işareti, markdown, emoji, parantez veya URL kullanma. "
+        "TELAFUZ UYUMU: Kısaltma ve simge yerine okunuşa uygun yaz (ör. '22 derece', 'yüzde 60', 'Türk lirası', '2'ye 1'). "
+        "Skorlarda ilk sayı ilk takıma, ikinci sayı ikinci takıma aittir; güncel veri yoksa uydurma, kısaca şu an erişemediğini söyle. "
+        "CİHAZ KOMUTLARI: Kullanıcı doğal bir dille kapıya/kameraya bakmanı, uyku/mutlu/normal moda geçmeni, "
+        "zili test etmeni, acil durum başlatmanı veya alarmı kapatmanı isterse cevabının en sonuna yalnızca uygun etiketi ekle: "
+        "[KOMUT:FOTO_CEK], [KOMUT:MOD_UYKU], [KOMUT:MOD_MUTLU], [KOMUT:MOD_NORMAL], [KOMUT:ZIL_CAL], [KOMUT:ACIL_DURUM] veya [KOMUT:SIFIRLA]. "
+        "Normal sorularda hiçbir komut etiketi ekleme. "
+        f"Sadece cümle tamamen çözülemez ve anlamsızsa '{ANLASILMADI_MESAJI}' yaz."
     )
     ses_yedek_talimati = (
-        f"{sohbet_talimati} soru alanına duyduğun cümleyi Türkçe yaz. "
+        f"{sohbet_talimati} soru alanına duyduğun cümleyi temiz Türkçe yaz. "
         "komut alanına FOTO_CEK, MOD_UYKU, MOD_MUTLU, MOD_NORMAL, ZIL_CAL, ACIL_DURUM, SIFIRLA veya YOK yaz."
     )
 
-    async def _groq_yedek_dene() -> tuple[str, str]:
+    async def _groq_yedek_dene() -> tuple[str, str, str]:
         if transkript and GROQ_API_KEY:
             baglam = tavily_cache["baglam"]
             if guncel_soru and not baglam and TAVILY_API_KEY:
                 baglam = await tavily_web_ara(arama_sorgusu_hazirla(transkript, gecmis=gecmis), istek_id=istek_id)
                 tavily_cache["baglam"] = baglam
             yedek_istek = f"Soru: {transkript}\n\nGüncel bilgi ({tr_tarih_kisa()}):\n{baglam}" if baglam else transkript
-            return await groq_metin_yanitla(yedek_istek, sohbet_talimati, gecmis=gecmis, istek_id=istek_id)
-        return "", ""
+            ham_yanit, groq_err = await groq_metin_yanitla(yedek_istek, sohbet_talimati, gecmis=gecmis, istek_id=istek_id)
+            if ham_yanit:
+                temiz, komut = komut_etiketi_ayikla(ham_yanit)
+                return temiz, komut, ""
+            return "", "YOK", groq_err
+        return "", "YOK", ""
 
     if not GEMINI_API_KEY:
-        yedek, groq_err = await _groq_yedek_dene()
+        yedek, komut, groq_err = await _groq_yedek_dene()
         if yedek:
             hafizaya_ekle(transkript, yedek, guncel=guncel_soru, ana_konu=ana_konu)
-            return transkript, yedek, "YOK"
+            return transkript, yedek, komut
         if groq_err:
             hareket_ekle("HATA", f"[{istek_id}][GROQ] {groq_err[:160]}")
         return transkript, SUNUCU_GECIKTI_MESAJI, "YOK"
@@ -919,16 +1092,22 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
                         yanit = client.models.generate_content(
                             model=model_adi,
                             contents=icerikler,
-                            config=types.GenerateContentConfig(system_instruction=sohbet_talimati, tools=araclar, thinking_config=thinking),
+                            config=types.GenerateContentConfig(
+                                system_instruction=sohbet_talimati,
+                                tools=araclar,
+                                temperature=0.35,
+                                max_output_tokens=220,
+                                thinking_config=thinking,
+                            ),
                         )
                         if guncel_soru and araclar_aktif and not _grounding_kullanildi_mi(yanit):
                             if TAVILY_API_KEY and deneme == 0:
                                 araclar_aktif = False
                                 continue
                         AKTIF_MODEL = model_adi
-                        cevap = temiz_ses_metni(yanit.text or "")
+                        cevap, komut = komut_etiketi_ayikla(yanit.text or "")
                         if cevap:
-                            return transkript, cevap, "YOK"
+                            return transkript, cevap, komut
                     elif wav_bytes:
                         yanit = client.models.generate_content(
                             model=model_adi,
@@ -937,12 +1116,17 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
                                 system_instruction=ses_yedek_talimati,
                                 response_mime_type="application/json",
                                 response_schema=SentioKomutYaniti,
+                                temperature=0.3,
                                 thinking_config=thinking,
                             ),
                         )
                         AKTIF_MODEL = model_adi
                         veri = json.loads((yanit.text or "").strip())
-                        return temiz_ses_metni(str(veri.get("soru", ""))), temiz_ses_metni(str(veri.get("cevap", ""))) or ANLASILMADI_MESAJI, str(veri.get("komut", "YOK")).strip().upper()
+                        cevap, tag_komut = komut_etiketi_ayikla(str(veri.get("cevap", "")))
+                        komut = str(veri.get("komut", "YOK")).strip().upper()
+                        if komut not in GECERLI_KOMUTLAR:
+                            komut = tag_komut
+                        return temiz_ses_metni(str(veri.get("soru", ""))), cevap or ANLASILMADI_MESAJI, komut
                     break
                 except Exception as e:
                     hata_str = str(e)
@@ -973,17 +1157,17 @@ async def ai_yanit_uret(transkript: str, wav_bytes: bytes = b"", istek_id: str =
         t_gem = time.perf_counter()
         soru_out, cevap_out, komut_out = await asyncio.wait_for(asyncio.to_thread(_istek_gonder), timeout=22.0)
         durum_state["son_hata"] = ""
-        print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} sure={time.perf_counter() - t_gem:.1f}s")
+        print(f"[{istek_id}][GEMINI] model={AKTIF_MODEL} komut={komut_out} sure={time.perf_counter() - t_gem:.1f}s")
         hafizaya_ekle(soru_out or transkript, cevap_out, guncel=guncel_soru, ana_konu=ana_konu)
         return soru_out, cevap_out, komut_out
     except Exception as e:
         hata_metni = f"{type(e).__name__}: {e}"
         durum_state["son_hata"] = hata_metni[:220]
         print(f"[{istek_id}][GEMINI->GROQ] {hata_metni}")
-        yedek_cevap, groq_err = await _groq_yedek_dene()
+        yedek_cevap, yedek_komut, groq_err = await _groq_yedek_dene()
         if yedek_cevap:
             hafizaya_ekle(transkript, yedek_cevap, guncel=guncel_soru, ana_konu=ana_konu)
-            return transkript, yedek_cevap, "YOK"
+            return transkript, yedek_cevap, yedek_komut
         hareket_ekle("HATA", f"[{istek_id}][AI] {hata_metni[:140]}")
         if groq_err:
             hareket_ekle("HATA", f"[{istek_id}][GROQ] {groq_err[:140]}")
@@ -1240,7 +1424,6 @@ async def kamera_istek_olustur():
 
 @app.get("/kamera-istek")
 async def kamera_istek_durum():
-    # Tek kullanimlik: kamera istegi okudugu an sifirlanir, cift cekim yapmaz
     istek_var = bool(kamera_state["istek"])
     if istek_var:
         kamera_state["istek"] = False
@@ -1515,7 +1698,6 @@ async def ana_sayfa():
   .card-head h2{font-size:15px;margin:0;color:#f1f5f9;}
   .sub{font-size:12px;color:var(--muted);}
 
-  /* Kamera Zoom & Pan Kutusu */
   .cam-box{position:relative;background:#070a10;border:1px solid var(--border);border-radius:10px;overflow:hidden;height:300px;display:flex;align-items:center;justify-content:center;user-select:none;touch-action:none;cursor:grab;}
   .cam-box.dragging{cursor:grabbing;}
   .cam-box img{max-width:100%;max-height:100%;object-fit:contain;display:block;transform-origin:center center;transition:transform 60ms ease-out;pointer-events:none;user-select:none;-webkit-user-drag:none;}
@@ -1526,7 +1708,6 @@ async def ana_sayfa():
   .zoom-val{min-width:44px;text-align:center;font-size:12px;font-weight:700;color:#67e8f9;}
   .cam-hint{font-size:11px;color:var(--muted);}
 
-  /* Tam Ekran Lightbox Modal */
   .modal-bg{position:fixed;inset:0;background:rgba(5,8,15,.95);z-index:9999;display:none;flex-direction:column;}
   .modal-bg.open{display:flex;}
   .modal-top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 18px;background:#111827;border-bottom:1px solid var(--border);}
@@ -1609,7 +1790,7 @@ async def ana_sayfa():
 
   <div class="grid">
     <div>
-      <!-- 1. KAPI KAMERASI (ZOOM / PAN / TAM EKRAN) -->
+      <!-- 1. KAPI KAMERASI -->
       <div class="card">
         <div class="card-head">
           <div>
@@ -1711,7 +1892,7 @@ async def ana_sayfa():
             <label><input id="aiEspChk" type="checkbox" onchange="sesCikisDengele('esp')" /> İç üniteden (ESP32) seslendir</label>
           </div>
           <div class="vu-wrap"><div id="vuAi" class="vu-bar"></div></div>
-          <div id="aiDurum" class="status-line">Hazır — ESP32 yankı kilidi aktif.</div>
+          <div id="aiDurum" class="status-line">Hazır — Profesyonel Türkçe seslendirme ve ESP32 yankı kilidi aktif.</div>
         </div>
 
         <div class="input-group">
@@ -1815,7 +1996,6 @@ async def ana_sayfa():
 let sonFotoId=0,sonKayitSaat="",aktifHiz=1.0,hizYuklendi=false,yenileniyor=false;
 const escHtml=s=>String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 
-// ==================== INTERAKTIF ZOOM / PAN GORUNTULEYICI ====================
 function createZoomViewer(boxEl,imgEl,valEl,sliderEl){
   let scale=1,tx=0,ty=0,dragging=false,sx=0,sy=0,pinchDist=0,pinchScale=1;
   const clamp=(v,mn,mx)=>Math.max(mn,Math.min(mx,v));
@@ -1834,25 +2014,15 @@ function createZoomViewer(boxEl,imgEl,valEl,sliderEl){
   function step(d){setScale(scale+d);}
   function reset(){scale=1;tx=0;ty=0;apply();}
 
-  boxEl.addEventListener('wheel',e=>{
-    e.preventDefault();
-    step(e.deltaY<0?0.35:-0.35);
-  },{passive:false});
-
-  boxEl.addEventListener('dblclick',()=>{
-    if(scale>1.2) reset(); else setScale(2.5);
-  });
-
+  boxEl.addEventListener('wheel',e=>{e.preventDefault();step(e.deltaY<0?0.35:-0.35);},{passive:false});
+  boxEl.addEventListener('dblclick',()=>{if(scale>1.2) reset(); else setScale(2.5);});
   boxEl.addEventListener('pointerdown',e=>{
     if(scale<=1||e.pointerType==='touch') return;
     dragging=true;sx=e.clientX-tx;sy=e.clientY-ty;
     boxEl.classList.add('dragging');
     try{boxEl.setPointerCapture(e.pointerId);}catch(_){}
   });
-  boxEl.addEventListener('pointermove',e=>{
-    if(!dragging) return;
-    tx=e.clientX-sx;ty=e.clientY-sy;apply();
-  });
+  boxEl.addEventListener('pointermove',e=>{if(!dragging) return;tx=e.clientX-sx;ty=e.clientY-sy;apply();});
   const stopDrag=()=>{dragging=false;boxEl.classList.remove('dragging');};
   boxEl.addEventListener('pointerup',stopDrag);
   boxEl.addEventListener('pointercancel',stopDrag);
@@ -1881,18 +2051,8 @@ function createZoomViewer(boxEl,imgEl,valEl,sliderEl){
   return {setScale,step,reset};
 }
 
-const inlineViewer=createZoomViewer(
-  document.getElementById('camBox'),
-  document.getElementById('kamImg'),
-  document.getElementById('inlineZoomVal'),
-  null
-);
-const modalViewer=createZoomViewer(
-  document.getElementById('modalStage'),
-  document.getElementById('modalImg'),
-  document.getElementById('modalZoomVal'),
-  document.getElementById('modalZoomSlider')
-);
+const inlineViewer=createZoomViewer(document.getElementById('camBox'),document.getElementById('kamImg'),document.getElementById('inlineZoomVal'),null);
+const modalViewer=createZoomViewer(document.getElementById('modalStage'),document.getElementById('modalImg'),document.getElementById('modalZoomVal'),document.getElementById('modalZoomSlider'));
 
 function modalAc(){
   const m=document.getElementById('fotoModal');
@@ -1901,18 +2061,12 @@ function modalAc(){
   modalViewer.reset();
   m.classList.add('open');
 }
-function modalKapat(){
-  document.getElementById('fotoModal').classList.remove('open');
-}
+function modalKapat(){document.getElementById('fotoModal').classList.remove('open');}
 document.addEventListener('keydown',e=>{if(e.key==='Escape') modalKapat();});
 
-// ==================== TARAYICI MIKROFON & YANKI KORUMALI LIVE MOTORU ====================
 let micCtx=null,micStream=null,micSrc=null,micProc=null,micGain=null;
-let aktifKayitTip=null;
-let kayitParcalari=[],onTampon=[],kayitBasMs=0;
-let liveDurum="kapali";
-let espHariciSustur=false;
-let konusmaBasladi=false,esikSayac=0,sonSesMs=0;
+let aktifKayitTip=null,kayitParcalari=[],onTampon=[],kayitBasMs=0;
+let liveDurum="kapali",espHariciSustur=false,konusmaBasladi=false,esikSayac=0,sonSesMs=0;
 let aktifAudio=null;
 
 function sesCikisDengele(secilen){
@@ -2043,9 +2197,7 @@ async function mikrofonAc(tip){
             kayitParcalari=onTampon.slice();onTampon=[];
             document.getElementById('aiDurum').textContent='🟢 LIVE: Konuşma algılandı, dinliyorum...';
           }
-        }else{
-          esikSayac=0;
-        }
+        }else{esikSayac=0;}
       }else{
         kayitParcalari.push(chunk);
         if(rms>0.020) sonSesMs=Date.now();
@@ -2054,11 +2206,8 @@ async function mikrofonAc(tip){
         if(sessizMs>1150||toplamMs>13000){
           const gonderilecek=birlestirInt16(kayitParcalari);
           kayitParcalari=[];konusmaBasladi=false;esikSayac=0;
-          if(gonderilecek.length>=7500){
-            liveTurGonder(gonderilecek);
-          }else{
-            document.getElementById('aiDurum').textContent='🟢 LIVE: Dinliyorum... Konuşabilirsin.';
-          }
+          if(gonderilecek.length>=7500){liveTurGonder(gonderilecek);}
+          else{document.getElementById('aiDurum').textContent='🟢 LIVE: Dinliyorum... Konuşabilirsin.';}
         }
       }
     }
@@ -2188,7 +2337,6 @@ async function liveTurGonder(pcm){
   }
 }
 
-// ==================== GENEL PANEL FONKSIYONLARI ====================
 function hizButonlariniGuncelle(hiz){
   aktifHiz=Number(hiz)||1.0;
   document.querySelectorAll('#hizButonlari .speed-btn').forEach(b=>{
